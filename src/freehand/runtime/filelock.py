@@ -11,11 +11,36 @@ if os.name != "nt":
     from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
 else:
     import ctypes
+    import functools
     import msvcrt
     from ctypes import wintypes
 
     LOCK_SH, LOCK_EX, LOCK_NB, LOCK_UN = 1, 2, 4, 8
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+
+    def _sid_string(sid) -> str:
+        value = wintypes.LPWSTR()
+        if not security.ConvertSidToStringSidW(sid, ctypes.byref(value)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return value.value
+        finally:
+            kernel.LocalFree(value)
+
+    @functools.lru_cache(maxsize=1)
+    def _user_sid() -> str:
+        token = wintypes.HANDLE()
+        if not security.OpenProcessToken(wintypes.HANDLE(-1), 8, ctypes.byref(token)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            info = ctypes.create_string_buffer(256)
+            if not security.GetTokenInformation(token, 1, info, len(info), ctypes.byref(wintypes.DWORD())):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return _sid_string(wintypes.LPVOID.from_buffer(info))
+        finally:
+            kernel.CloseHandle(token)
 
     class Overlapped(ctypes.Structure):
         _fields_ = [("internal", ctypes.c_size_t), ("high", ctypes.c_size_t),
@@ -57,10 +82,9 @@ def _security_attributes(flags: str):
     class SecurityAttributes(ctypes.Structure):
         _fields_ = [("size", wintypes.DWORD), ("descriptor", wintypes.LPVOID), ("inherit", wintypes.BOOL)]
 
-    security = ctypes.WinDLL("advapi32", use_last_error=True)
     descriptor = wintypes.LPVOID()
-    # Protected DACL, full control for OWNER RIGHTS, SYSTEM and local administrators.
-    acl = "D:P" + "".join(f"(A;{flags};FA;;;{sid})" for sid in ("OW", "SY", "BA"))
+    # Elevated programs can create files owned by Administrators. Grant the actual user access after elevation ends.
+    acl = "D:P" + "".join(f"(A;{flags};FA;;;{sid})" for sid in (_user_sid(), "OW", "SY", "BA"))
     if not security.ConvertStringSecurityDescriptorToSecurityDescriptorW(acl, 1, ctypes.byref(descriptor), None):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
@@ -102,35 +126,15 @@ def private_output(path: Path) -> int:
 
 def private_access(path: Path, *, writes_only: bool = False) -> bool | None:
     """Check the owner and allowed SIDs. Unrecognized grants or unavailable ACLs cannot establish trust."""
-    security = ctypes.WinDLL("advapi32", use_last_error=True)
     ref, pointer = ctypes.byref, wintypes.LPVOID
-
-    def sid_string(sid):
-        value = wintypes.LPWSTR()
-        if not security.ConvertSidToStringSidW(sid, ref(value)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            return value.value
-        finally:
-            kernel.LocalFree(value)
-
     owner, acl, descriptor = pointer(), pointer(), pointer()
     if security.GetNamedSecurityInfoW(str(path), 1, 5, ref(owner), None, ref(acl), None, ref(descriptor)):
         return None
     try:
         if not acl or not owner:
             return False
-        token = wintypes.HANDLE()
-        if not security.OpenProcessToken(wintypes.HANDLE(-1), 8, ref(token)):
-            return None
-        try:
-            info = ctypes.create_string_buffer(256)
-            if not security.GetTokenInformation(token, 1, info, len(info), ref(wintypes.DWORD())):
-                return None
-            allowed = {"S-1-5-18", "S-1-5-32-544", sid_string(pointer.from_buffer(info))}
-        finally:
-            kernel.CloseHandle(token)
-        if sid_string(owner) not in allowed:
+        allowed = {"S-1-5-18", "S-1-5-32-544", _user_sid()}
+        if _sid_string(owner) not in allowed:
             return False
         allowed.add("S-1-3-4")  # OWNER RIGHTS
         count = wintypes.WORD.from_address(acl.value + 4).value
@@ -146,7 +150,7 @@ def private_access(path: Path, *, writes_only: bool = False) -> bool | None:
             mask = wintypes.DWORD.from_address(ace.value + 4).value
             if writes_only and not mask & 0x500D0156:  # generic write/all, delete, ACL, data, attributes, children
                 continue
-            if sid_string(pointer(ace.value + 8)) not in allowed:
+            if _sid_string(pointer(ace.value + 8)) not in allowed:
                 return False
         return bool(count)
     except OSError:

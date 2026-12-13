@@ -1056,13 +1056,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "configured" if prob is None else "not configured — run `freehand login` or set an API key")
     home = auth.home()
     files = ("auth.json", "web.json")
-    for fname in (("", *files) if os.name == "nt" else files):
+    for fname in (("", "config.json", *files) if os.name == "nt" else files):
         fp = home / fname
         if fp.exists() and os.name == "nt":
             from freehand.windows_tools import private_access
             private = private_access(fp)
-            row(private, fname or "home", {True: "private Windows ACL", False: "shared ACL; use a private folder",
+            advice = "restrict file permissions" if fname else "use a private folder"
+            row(private, fname or "home", {True: "private Windows ACL", False: f"shared ACL; {advice}",
                                           None: "could not verify permissions (check with icacls)"}[private])
+        elif fname == "config.json":
+            row(None, fname, "no settings file")
         elif fp.exists():
             mode = stat.S_IMODE(fp.stat().st_mode)
             safe = (mode & 0o077) == 0

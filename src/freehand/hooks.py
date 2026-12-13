@@ -89,7 +89,7 @@ def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, b
                 folder = str(cwd) if cwd and cwd.is_dir() else None
                 native = False
                 if os.name == "nt":
-                    from freehand.windows_tools import command_line, server_command, split_command
+                    from freehand.windows_tools import command_line, helper_env, server_command, split_command
                     args = split_command(command)
                     # An .exe argument of a shell script does not turn the script into a native command.
                     native = bool(re.fullmatch(r"[a-z]:[\\/].*\.exe", args[0], re.I))
@@ -108,8 +108,10 @@ def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, b
                         proc.wait()
                         raise
                 else:
+                    # Native npm launchers may invoke a bare node. Keep the project as cwd, out of cmd's search.
                     status = subprocess.run(command, shell=os.name != "nt", stdin=stdin, stdout=stdout,
-                                            stderr=stderr, timeout=spec["timeout_s"], cwd=folder).returncode
+                                            stderr=stderr, timeout=spec["timeout_s"], cwd=folder,
+                                            env=helper_env() if native else None).returncode
                 reason = _hook_reason(stderr, stdout) if blocking and status != 0 else ""
         except subprocess.TimeoutExpired:
             if blocking:

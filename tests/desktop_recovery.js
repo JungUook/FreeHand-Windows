@@ -21,7 +21,7 @@ try {
       "[Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value }"],
       { encoding: "ascii", env: { ...process.env, FH_FILE: file } });
     const [user, ...grants] = acl.trim().split(/\r?\n/);
-    assert.ok(grants.includes(user) || grants.includes("S-1-3-4"));
+    assert.ok(grants.includes(user) && grants.includes("S-1-3-4"));
     assert.ok(grants.every(sid => [user, "S-1-3-4", "S-1-5-18", "S-1-5-32-544"].includes(sid)));
   }
   console.log("ok");

@@ -6,6 +6,21 @@ const object = (value) => value && typeof value === "object" && !Array.isArray(v
 function read(file) {
   try { const data = JSON.parse(fs.readFileSync(file, "utf8")); return object(data) ? data : {}; } catch { return {}; }
 }
+let userSid;
+function privateFile(file) {
+  const system = path.join(process.env.SystemRoot, "System32");
+  const { execFileSync } = require("node:child_process");
+  // The default owner of a file created while elevated can be Administrators instead of the signed-in user.
+  if (!userSid) {
+    const user = execFileSync(path.join(system, "whoami.exe"), ["/user", "/fo", "csv", "/nh"],
+      { windowsHide: true, encoding: "latin1" });
+    userSid = user.trim().match(/,"(S-1-[0-9-]+)"$/)?.[1];
+    if (!userSid) throw new Error("Cannot verify the current Windows user.");
+  }
+  execFileSync(path.join(system, "icacls.exe"),
+    [file, "/inheritance:r", "/grant:r", "*" + userSid + ":F", "*S-1-3-4:F", "*S-1-5-18:F", "*S-1-5-32-544:F"],
+    { windowsHide: true, stdio: "ignore" });
+}
 function write(file, data) {
   const encoded = JSON.stringify(data);
   if (Buffer.byteLength(encoded) > 96_000_000) throw new Error("Draft recovery storage exceeds 96 MB");
@@ -14,12 +29,7 @@ function write(file, data) {
   const descriptor = fs.openSync(tmp, "wx", 0o600);
   try {
     try {
-      if (process.platform === "win32") {
-        const icacls = path.join(process.env.SystemRoot, "System32", "icacls.exe");
-        require("node:child_process").execFileSync(icacls,
-          [tmp, "/inheritance:r", "/grant:r", "*S-1-3-4:F", "*S-1-5-18:F", "*S-1-5-32-544:F"],
-          { windowsHide: true, stdio: "ignore" });
-      }
+      if (process.platform === "win32") privateFile(tmp);
       fs.writeFileSync(descriptor, encoded);
     } finally { fs.closeSync(descriptor); }
     fs.renameSync(tmp, file);

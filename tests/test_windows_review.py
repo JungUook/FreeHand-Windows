@@ -48,7 +48,7 @@ def test_shared_home_blocks_hooks_and_trust(tmp_path, isolated_home, capsys):
     assert "writable by other accounts" in capsys.readouterr().err
     assert not filelock.private_access(isolated_home, writes_only=True)
     assert session.trust(tmp_path) is None
-    assert hooks.run_event("pre_bash", {}, cwd=tmp_path, blocking=True) is None
+    assert "permissions" in hooks.run_event("pre_bash", {}, cwd=tmp_path, blocking=True)
     assert not (tmp_path / "executed").exists()
     directory = session.create(tmp_path, interactive=True)
     for path in (session.settings_path(), directory / "session.json", directory / "config.json"):
@@ -514,3 +514,116 @@ def test_npm_helpers_ignore_current_folder(tmp_path, monkeypatch):
         assert marker.read_text().strip() == "tools"
     finally:
         transport.close()
+
+
+@pytest.mark.parametrize("event", ["pre_bash", "on_session_start"])
+def test_native_hook_uses_path_node_and_keeps_project_cwd(tmp_path, monkeypatch, event):
+    project, shims, tools = [tmp_path / name for name in ("project", "npm", "tools")]
+    for folder in (project, shims, tools):
+        folder.mkdir()
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+    monkeypatch.setenv("PATH", os.pathsep.join(map(str, [shims, tools, Path(os.environ["SystemRoot"]) / "System32"])))
+    monkeypatch.setenv("FREEHAND_TEST_ENV", "preserved")
+    (project / "node.cmd").write_bytes(b"@echo wrong>project-node-ran\n")
+    (tools / "node.cmd").write_bytes(b"@echo %FREEHAND_TEST_ENV%>path-node-ran\n")
+    (shims / "notify-done.cmd").write_bytes(b'@set "_prog=node"\n@"%_prog%" "%~dp0cli.js" %*\n')
+    session.save_setting("hooks", {event: [f'notify-done "{tmp_path / "log.txt"}"']})
+    assert hooks.run_event(event, {}, cwd=project, blocking=event == "pre_bash") is None
+    assert not (project / "project-node-ran").exists()
+    assert (project / "path-node-ran").read_text().strip() == "preserved"
+    assert "NoDefaultCurrentDirectoryInExePath" not in os.environ
+
+
+def _share_settings(data):
+    session.write_settings(data)
+    cfg = session.settings_path()
+    program = Path(os.environ["SystemRoot"]) / "System32/icacls.exe"
+    subprocess.run([program, cfg, "/grant", "*S-1-5-32-545:M"], check=True, capture_output=True)
+    assert filelock.private_access(cfg.parent, writes_only=True)
+    assert filelock.private_access(cfg, writes_only=True) is False
+    return cfg
+
+
+def test_shared_config_warns_and_blocks_policy_without_running_it(tmp_path):
+    cfg = _share_settings({"hooks": {"pre_bash": ["touch executed"], "post_turn": ["touch notified"]},
+                           "projects": {"project": "trusted"}, "mcp_servers": {"sample": {}}})
+    assert not session.load_settings()
+    assert "permissions" in hooks.run_event("pre_bash", {}, cwd=tmp_path, blocking=True)
+    assert hooks.run_event("post_turn", {}, cwd=tmp_path) is None
+    assert not (tmp_path / "executed").exists() and not (tmp_path / "notified").exists()
+
+    def cli_result(command):
+        return subprocess.run([sys.executable, "-m", "freehand", command], cwd=tmp_path,
+                              env=dict(os.environ, PYTHONUTF8="1", PYTHONPATH=str(ROOT / "src")),
+                              capture_output=True, encoding="utf-8", timeout=30)
+
+    start = cli_result("sessions")
+    warning = auth.home_warning(cfg.parent)
+    assert "config.json" in warning and "pre_bash" in warning
+    assert start.returncode == 0 and warning in start.stderr
+    assert server.Hub(tmp_path).settings(tmp_path)["home_warning"] == warning
+    report = cli_result("doctor")
+    assert report.returncode == 1
+    assert any("home " in line and "private Windows ACL" in line for line in report.stdout.splitlines())
+    assert any("config.json" in line and "shared ACL" in line for line in report.stdout.splitlines())
+    assert filelock.private_access(cfg, writes_only=True) is False
+    # A private replacement must work in the same process, without caching the old permission decision.
+    session.write_settings({"hooks": {"pre_bash": ["exit 3"]}})
+    assert not auth.home_warning(cfg.parent)
+    assert hooks.run_event("pre_bash", {}, cwd=tmp_path, blocking=True) == "hook exited with status 3"
+
+
+def test_shared_config_without_policy_does_not_block_unrelated_commands(tmp_path):
+    cfg = _share_settings({"hooks": {"post_turn": ["exit 4"]}})
+    assert "config.json" in auth.home_warning(cfg.parent)
+    assert hooks.run_event("pre_bash", {}, cwd=tmp_path, blocking=True) is None
+    cfg.unlink()
+    assert not auth.home_warning(cfg.parent)
+
+
+def test_shared_config_is_visible_at_web_startup(tmp_path, chrome_binary):
+    from test_server import Client
+    from test_web_e2e import CDPPage
+    cfg = _share_settings({"hooks": {"pre_bash": ["exit 3"]}})
+    client = Client(tmp_path / "project")
+    try:
+        page = CDPPage(chrome_binary)
+        try:
+            page.navigate(server.address(client.httpd, client.hub))
+            page.wait_for("!document.getElementById('notice').hidden && "
+                          "document.getElementById('notice').textContent.includes('config.json')")
+            assert auth.home_warning(cfg.parent) in page.eval("document.getElementById('notice').textContent")
+        finally:
+            page.close()
+    finally:
+        client.close()
+
+
+def test_private_output_grants_the_signed_in_user_explicitly():
+    session.write_settings({"theme": "dark"})
+    path = session.settings_path()
+    assert_private(path)
+    script = ("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
+              "[IO.File]::GetAccessControl($env:FH_FILE).GetAccessRules($true,$true,"
+              "[Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value }")
+    output = subprocess.check_output(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                                     env=dict(os.environ, FH_FILE=str(path)))
+    user, *grants = output.decode("ascii").splitlines()
+    assert set(grants) == {user, "S-1-3-4", "S-1-5-18", "S-1-5-32-544"}
+
+
+def test_cached_login_retains_native_temp_for_home_relative_hooks(tmp_path, monkeypatch):
+    temporary = tmp_path / "temporary files"
+    home = temporary / "test home"
+    home.mkdir(parents=True)
+    for name in ("TEMP", "TMP"):
+        monkeypatch.setenv(name, str(temporary))
+    monkeypatch.setenv("HOME", str(home))
+    (home / ".bash_profile").write_bytes(b'echo loaded >> "$HOME/logins"\nexport POLICY=active\n')
+    (home / "check.sh").write_bytes(b'#!/bin/sh\ncat > payload.json\nprintf "%s" "$POLICY" >&2\nexit 1\n')
+    session.save_setting("hooks", {"pre_bash": ["~/check.sh"]})
+    for number in (1, 2):
+        denial = hooks.run_event("pre_bash", {"turn": number}, cwd=tmp_path, blocking=True)
+        assert denial == "active"
+        assert json.loads((tmp_path / "payload.json").read_bytes()) == {"event": "pre_bash", "turn": number}
+    assert (home / "logins").read_text().splitlines() == ["loaded"]

@@ -185,22 +185,14 @@ def load_settings(*, strict: bool = False) -> dict[str, Any]:
     try:
         data = read_settings()
         if os.name == "nt" and any(k in data for k in ("hooks", "projects", "mcp_servers")):
-            path = settings_path()
-            for item in (path.parent, path):
-                access = fcntl.private_access(item, writes_only=True)
-                if access is None:
-                    # A replacement may also race the ACL query.
-                    for delay in (.002, .01, .05):
-                        time.sleep(delay)
-                        access = fcntl.private_access(item, writes_only=True)
-                        if access is not None:
-                            break
-                    if access is None and strict:
-                        raise SettingsError("Cannot verify settings permissions.")
-                if not access:
-                    for key in ("hooks", "projects", "mcp_servers"):
-                        data.pop(key, None)
-                    break
+            name, access = auth.settings_access(settings_path().parent, config_loaded=True)
+            if not access:
+                # Ignoring an untrusted policy must not turn a pre_bash denial into permission to run.
+                hooks = data.get("hooks")
+                if strict and (access is None or (isinstance(hooks, dict) and hooks.get("pre_bash"))):
+                    raise SettingsError(f"Cannot verify {name} permissions for pre_bash.")
+                for key in ("hooks", "projects", "mcp_servers"):
+                    data.pop(key, None)
         return data
     except SettingsError:
         if strict:

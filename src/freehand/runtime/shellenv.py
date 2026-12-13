@@ -216,7 +216,10 @@ def _bash_env(shell: str, cwd: Any, env: dict[str, str]) -> dict[str, str]:
         if key in _login_cache:
             return _login_cache[key].copy()
         # Keep profile output out of the environment and do not expose the session's command to profile fd changes.
-        probe = r'builtin printf "\0FH-EXPORTS\0"; exec /usr/bin/env -0'
+        # MSYS may spell the home as /tmp/... and share a different /tmp mount with another shell
+        # on the next launch. Resolve the three paths in the shell that produced them, before caching.
+        probe = (r'_fh_paths=$(/usr/bin/cygpath -aw -- "${HOME:-.}" "${TEMP:-.}" "${TMP:-.}") || exit 125; '
+                 r'builtin printf "\0FH-EXPORTS\0%s\0" "$_fh_paths"; exec /usr/bin/env -0')
         proc = launch([shell, "-lc", probe, "bash"], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
@@ -227,14 +230,19 @@ def _bash_env(shell: str, cwd: Any, env: dict[str, str]) -> dict[str, str]:
             if isinstance(exc, subprocess.TimeoutExpired):
                 raise OSError("Timed out loading the Git Bash login environment.") from None
             raise
-        marker, fields = data.partition(b"\0FH-EXPORTS\0")[1:]
-        if proc.returncode or not marker or not fields.endswith(b"\0"):
+        marker, payload = data.partition(b"\0FH-EXPORTS\0")[1:]
+        paths, _, fields = payload.partition(b"\0")
+        native = paths.decode("utf-8", "replace").splitlines()
+        if proc.returncode or not marker or len(native) != 3 or not fields.endswith(b"\0"):
             raise OSError("Git Bash could not load the login environment. Check the shell profile.")
         exported = {}
         for item in fields.split(b"\0"):
             name, sep, value = item.decode("utf-8", "replace").partition("=")
             if sep and name and name not in {"PWD", "OLDPWD", "SHLVL", "_", winprocess.DAEMON_JOB}:
                 exported[name] = value
+        for name, path in zip(("HOME", "TEMP", "TMP"), native):
+            if exported.get(name):
+                exported[name] = path
         # A native Windows process requires a semicolon PATH. Restore the shell's colon PATH inside Bash.
         exported["_FH_LOGIN_PATH"] = exported.get("PATH", "")
         exported["PATH"] = env.get("PATH", "")

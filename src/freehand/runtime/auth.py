@@ -73,11 +73,37 @@ class NeedLogin(AuthError):
 _PRIVATE_HOMES: set[str] = set()
 
 
+def settings_access(home: Path, *, config_loaded: bool = False) -> tuple[str, bool | None]:
+    """Return the first unsafe or unverifiable Windows settings location, for both warnings and enforcement."""
+    if os.name == "nt":
+        for name, item in (("FREEHAND_HOME", home), ("config.json", home / "config.json")):
+            if item != home and not config_loaded:
+                # An absent config is normal at startup. Never exempt a file that supplied settings just read.
+                try:
+                    item.stat()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    pass
+            access = fcntl.private_access(item, writes_only=True)
+            # An atomic replacement can race the ACL query too.
+            for delay in (.002, .01, .05):
+                if access is not None:
+                    break
+                time.sleep(delay)
+                access = fcntl.private_access(item, writes_only=True)
+            if not access:
+                return name, access
+    return "", True
+
+
 def home_warning(path: Path) -> str:
-    if os.name == "nt" and not fcntl.private_access(path, writes_only=True):
-        return ("FREEHAND_HOME may be writable by other accounts. Hooks, MCP servers and project trust "
-                "from config.json are disabled. Choose a private folder.")
-    return ""
+    name, access = settings_access(path)
+    if not name:
+        return ""
+    issue = "may be writable by other accounts" if access is False else "has unverifiable permissions"
+    return (f"{name} {issue}. Hooks, MCP servers and project trust from config.json are disabled. "
+            "Commands requiring pre_bash are blocked. Check permissions with freehand doctor.")
 
 
 def home() -> Path:

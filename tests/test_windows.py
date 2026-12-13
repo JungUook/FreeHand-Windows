@@ -133,11 +133,13 @@ def test_private_home_acl(isolated_home):
     grant_users(isolated_home.parent)
     assert not auth.fcntl.private_access(isolated_home.parent, writes_only=True)
     assert auth.home() == isolated_home
-    script = ("$acl = [IO.Directory]::GetAccessControl($env:FREEHAND_HOME); "
+    script = ("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
+              "$acl = [IO.Directory]::GetAccessControl($env:FREEHAND_HOME); "
               "$acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]) | "
               "ForEach-Object { $_.IdentityReference.Value }")
     output = subprocess.check_output(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script])
-    assert set(output.decode("ascii").splitlines()) == {"S-1-3-4", "S-1-5-18", "S-1-5-32-544"}
+    user, *grants = output.decode("ascii").splitlines()
+    assert set(grants) == {user, "S-1-3-4", "S-1-5-18", "S-1-5-32-544"}
 
 
 def test_cli_json_resume_and_export(tmp_path):
