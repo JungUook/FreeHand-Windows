@@ -49,6 +49,15 @@ except ImportError:                    # run as a script (container mode)
 COPILOT = "copilot"
 RESPONSES, ANTHROPIC, CHAT = "openai-responses", "anthropic", "openai-chat"
 
+# Persistent is an alternative to fixed effort. Only the Responses API hosts the required clock.
+PERSISTENT_MODEL = "gpt-6.3-astra"
+TIMING_ITEMS = ("reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output")
+
+
+def supports_persistent(cfg: dict[str, Any], model: str) -> bool:
+    return (model == PERSISTENT_MODEL and (cfg.get("provider") or RESPONSES) == RESPONSES
+            and not cfg.get("gateway") and str(cfg.get("api_base") or _auth.RESOURCE).rstrip("/") == _auth.RESOURCE)
+
 
 class StreamFailure(Exception):
     """The stream reported a failure (`response.failed` or an `error` event) after the HTTP 200."""
@@ -180,6 +189,10 @@ KEEPALIVE_GRACE = 4
 
 def stall_timeout(agent: Any) -> float:
     """Seconds a stream may carry keep-alives without any part of the reply."""
+    # A live Persistent stream can spend more than the normal grace period on one step. A silent socket
+    # still honours stream_idle_timeout_ms, and cancellation still closes it immediately.
+    if agent.cfg.get("reasoning_effort") == "persistent":
+        return 24 * 3600
     return response_timeout(agent) * KEEPALIVE_GRACE
 
 
@@ -268,7 +281,7 @@ class Responses:
                 kept.append(it)
             elif t == "message":
                 kept.append({"type": "message", "role": it.get("role", "assistant"), "id": it.get("id"),
-                             "content": it.get("content", [])})
+                             "content": it.get("content", []), **({"phase": it["phase"]} if it.get("phase") else {})})
                 text += _text(it.get("content"))
             elif t == "function_call":
                 kept.append({k: it[k] for k in ("type", "id", "call_id", "name", "arguments") if k in it})
@@ -318,13 +331,16 @@ class Responses:
 
     def body(self, agent: Any, plan: bool) -> dict[str, Any]:
         cfg = agent.cfg
-        items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
-                 for it in self.sendable(agent.items)]
         effort = cfg.get("reasoning_effort") or "medium"
+        persistent = effort == "persistent"
+        # Replay the hosted clock and original cutoff in order on every continuation, including after reconnects.
+        items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
+                 for it in self.sendable(agent.items) if persistent or it.get("type") not in TIMING_ITEMS]
         body: dict[str, Any] = {
-            "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items, "tools": agent.tools,
+            "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items,
+            "tools": [*agent.tools, {"type": "clock"}] if persistent else agent.tools,
             "parallel_tool_calls": bool(cfg.get("parallel_tool_calls", True)),
-            "reasoning": {"effort": effort},
+            "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}} if persistent else {"effort": effort},
             "store": False, "include": ["reasoning.encrypted_content"],
             "stream": bool(cfg.get("stream", True)) or plan,       # a ChatGPT sign-in requires streaming
         }

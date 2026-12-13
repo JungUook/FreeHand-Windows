@@ -1277,7 +1277,7 @@
       draw();
     },
     // Models, as a newcomer meets it: what new conversations will use and whether it works, the connections as
-    // rows that open in place (model from a list, effort from three steps, the key pasted where it is missing),
+    // rows that open in place (model and its reasoning options, the key pasted where it is missing),
     // and adding one as two steps: pick a service, then sign in or paste its key. Everything else about a
     // connection (protocol, endpoint, gateway, limits) is under its Advanced settings, the full editor.
     async models(body, sid, options = {}) {
@@ -1486,7 +1486,8 @@
         custom.setAttribute("aria-label", tr("Model ID", "模型 ID"));
         custom.hidden = true;
         const choose = async (model) => {
-          await save(p, { model });
+          const reset = p.config.reasoning_effort === "persistent" && model !== currentModel;
+          await save(p, { model, ...(reset ? { reasoning_effort: null } : {}) });
           if (model && modelsView.pendingDefault === p.id) {
             modelsView.pendingDefault = null;
             await post("connection", { id: p.id, operation: "activate" });
@@ -1665,16 +1666,26 @@
         rows.push(checkCard);
         rows.push(modelsCard);
         if (p.credential?.ready && !connectionChecks.has(p.id)) checkConnection(p.id, sid);
-        // effort in three steps, with the model's own default first
-        const efforts = [["", tr("Default", "默认")], ["low", tr("Low", "低")], ["medium", tr("Medium", "中")],
-          ["high", tr("High", "高")]];
-        const effortNow = p.config.reasoning_effort || "";
-        if (effortNow && !efforts.some(([v]) => v === effortNow)) efforts.push([effortNow, effortNow]);
-        rows.push(sub(tr("Thinking", "思考强度"), tr("How hard the model thinks before it answers.",
-          "模型回答前思考的深度。"), seg(efforts, effortNow, guard(async (v) => {
+        const levels = p.efforts || [];
+        const names = { Off: "关闭", On: "开启", Low: "低", Medium: "中", High: "高", "Extra high": "超高", Max: "最高" };
+        const efforts = [["", tr("Default", "默认")], ...levels.map((v) => {
+          const name = effortName(v, levels);
+          return [v, v === "persistent" ? tr("Persistent (up to 24h)", "持续推理（最长 24 小时）") : tr(name, names[name])];
+        })];
+        const thinking = tr("Thinking", "思考强度");
+        const selected = levels.length ? fitEffort(p.config.reasoning_effort || "high", levels) : "";
+        const effort = select(efforts, p.config.reasoning_effort ? selected : "", guard(async (v) => {
           await save(p, { reasoning_effort: v || null });
           toast(tr("Saved", "已保存"));
-        }))));
+        }));
+        effort.setAttribute("aria-label", thinking);
+        effort.disabled = !levels.length;
+        const detail = levels.includes("persistent")
+          ? tr("Persistent can work for up to 24 hours and may use more tokens.",
+            "持续推理最长可工作 24 小时，可能会消耗更多令牌。")
+          : levels.length ? tr("How hard the model thinks before it answers.", "模型回答前思考的深度。")
+            : tr("Set by the model", "由模型决定");
+        rows.push(sub(thinking, detail, effort));
         const more = el("div", "card conn-sub conn-links");
         const advanced = button(tr("Advanced settings", "高级设置"), () => {
           modelsView.advanced = p.id; panels.models(body, sid, options);
@@ -2128,8 +2139,9 @@
         fields.model.placeholder = data.defaults?.models?.[provider.value] || "";
       });
       const effort = entry("reasoning_effort", tr("Reasoning effort", "推理强度"),
-        tr("A level your model supports, such as low, medium or high.",
-          "填写模型支持的级别，例如 low、medium 或 high。"), data.defaults?.reasoning_effort || "high");
+        tr("Use a supported level such as high, xhigh or max. GPT-6.3 Astra also accepts persistent (up to 24h).",
+          "填写模型支持的级别，如 high、xhigh 或 max。GPT-6.3 Astra 还支持 persistent（最长 24 小时）。"),
+        data.defaults?.reasoning_effort || "high");
       const tierSelect = (value, inherited = false) => {
         const choices = [["", inherited ? tr("Inherit connection", "继承连接设置")
           : tr("Unspecified (server default)", "未指定（跟随服务端）")],

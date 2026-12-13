@@ -80,7 +80,7 @@ NON_RETRYABLE_CODES = {
     "chatpass_v2_invalid_authorization_context", "insufficient_quota",
     "quota_exceeded", "usage_limit_reached", "billing_hard_limit_reached", "invalid_api_key",
     "authentication_error", "permission_error", "invalid_request_error", "context_length_exceeded",
-    "model_not_found", "content_policy_violation",
+    "model_not_found", "content_policy_violation", "reasoning_deadline_exceeded",
 }
 USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
 
@@ -95,6 +95,8 @@ def _per_million(inp: float, cached: float, write: float, out: float) -> dict[st
 # in a session's config.json overrides this table.
 LONG_CONTEXT_ABOVE = 272_000
 PRICING: dict[str, dict[str, Any]] = {
+    # developers.openai.com/api/docs/models/gpt-6.3-astra (standard tier, 2026-12-14).
+    "gpt-6.3-astra": {**_per_million(8, 0.40, 10, 40), "long": _per_million(16, 0.80, 20, 60)},
     "gpt-6.2-astra": {**_per_million(8, 0.40, 10, 40), "long": _per_million(16, 0.80, 20, 60)},
     "gpt-6.2-sol": {**_per_million(2, 0.10, 2.50, 10), "long": _per_million(4, 0.20, 5, 15)},
     "gpt-6.1-sol": {**_per_million(2, 0.10, 2.50, 10), "long": _per_million(4, 0.20, 5, 15)},
@@ -232,7 +234,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "stream": "stream responses as server-sent events; always on with a ChatGPT sign-in, which requires it",
         "prompt_cache_key": "send the session ID as prompt_cache_key and as the session_id header, so the provider routes "
                             "every turn of the session to the same prompt cache",
-        "reasoning_effort": "low | medium | high: reasoning effort of every model call",
+        "reasoning_effort": "model-specific effort up to max, or persistent for GPT-6.3 Astra on OpenAI Responses",
         "reasoning_summary": "auto | concise | detailed: ask for reasoning summaries to show the person; null = none",
         "service_tier": "openai-responses: processing tier sent unchanged, e.g. priority; null = omit the field",
         "progress_updates": "progress instructions and bounded silence reminders; interactive sessions default to true",
@@ -1256,6 +1258,9 @@ class Agent:
         return f"{host} answered HTTP {status}: {detail}"
 
     def call_model(self) -> dict[str, Any]:
+        if self.cfg.get("reasoning_effort") == "persistent" and not _providers.supports_persistent(
+                self.cfg, self.cfg["model"]):
+            raise ModelError(400, "Persistent reasoning requires GPT-6.3 Astra on OpenAI Responses.")
         force_refresh = refreshed = False
         unreadable = retries = connection_retries = 0
         limit = self._retry_limit("stream_max_retries")
@@ -1448,6 +1453,9 @@ class Agent:
                     extra.pop(key, None)
                 request.cfg = {**original_cfg, "max_output_tokens": cap, "mid_turn_steering": "off",
                                "parallel_tool_calls": True, "request_extra": extra}
+                if request.cfg.get("reasoning_effort") == "persistent":
+                    # The summary is a separate, tool-free call. It must not start another 24-hour task.
+                    request.cfg["reasoning_effort"] = "low"
                 resp = self.call_model()
                 self.account(resp)
                 self.meta["last_context_tokens"], self.context_est = last_context, context_est
@@ -1475,6 +1483,11 @@ class Agent:
         self._check_cancel()
         replacement = [self.provider.user([{"type": "input_text", "text":
                                            _compaction.PREFIX + summary + _compaction.SUFFIX}]), *prepared["kept"]]
+        if (self.cfg.get("reasoning_effort") == "persistent"
+                and not any(it.get("type") == "reasoning_deadline" for it in prepared["kept"])):
+            deadline = next((it for it in reversed(original) if it.get("type") == "reasoning_deadline"), None)
+            if deadline:
+                replacement.insert(1, deadline)
         if not summary or _compaction.estimate(replacement) >= _compaction.estimate(original):
             self.compaction_event("compaction_failed", error="the summary would not reduce the context")
             return False
@@ -1749,7 +1762,10 @@ class Agent:
                 resp = self.call_model()
             except ModelError as exc:
                 # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
-                if exc.status == 400 and re.search(r"\beffort\b|\breasoning_effort\b", exc.body, re.I):
+                if exc.code == "reasoning_deadline_exceeded":
+                    return "error", "Persistent reasoning reached its 24-hour deadline."
+                if exc.status == 400 and re.search(
+                        r"\beffort\b|\breasoning_effort\b|persistent|reasoning_deadline", exc.body, re.I):
                     return "error", self.failure_text(exc)
                 if _compaction.overflow(exc):
                     if not overflow_compacted and self.compact_context(force=True):
@@ -1821,7 +1837,8 @@ class Agent:
                 self.save_transcript()
                 self.save_meta()
                 return "stopped_refusal", refused
-            new_items, calls, reply = self.provider.digest(resp, bool(self.cfg.get("keep_reasoning_items", True)))
+            keep = self.cfg.get("reasoning_effort") == "persistent" or self.cfg.get("keep_reasoning_items", True)
+            new_items, calls, reply = self.provider.digest(resp, bool(keep))
             if not calls and not reply.strip() and resp.get("status") != "incomplete":
                 # A completed API request can still contain no answer. Retry without adding empty assistant turns
                 # or extra harness notes to the context; the trace and usage keep every attempt.
@@ -1842,10 +1859,18 @@ class Agent:
             if progress is not None:
                 progress.observe(reply)
             self.items.extend(new_items)
-            if resp.get("status") == "incomplete":
-                self.notes.append(f"[harness] the model response was cut off: {json.dumps(resp.get('incomplete_details'))}")
             if reply:
                 self.journal("assistant", text=reply)
+            if resp.get("status") == "incomplete":
+                if (resp.get("incomplete_details") or {}).get("reason") == "reasoning_deadline_exceeded":
+                    # A retry cannot extend the deadline and could repeat a tool with side effects.
+                    if calls:
+                        self.repair_tool_pairs()
+                    self.save_transcript()
+                    self.save_meta()
+                    return "error", "Persistent reasoning reached its 24-hour deadline. Any partial reply was saved."
+                details = json.dumps(resp.get("incomplete_details"))
+                self.notes.append(f"[harness] the model response was cut off: {details}")
             if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)
                 self.journal("input_transformations", entries=resp["input_transformations"])
             for k, call in enumerate(calls, 1):

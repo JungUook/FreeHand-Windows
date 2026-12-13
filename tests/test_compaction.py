@@ -74,6 +74,25 @@ def test_summary_and_continuation_use_current_provider_and_preserve_tail(tmp_pat
         server.close()
 
 
+def test_persistent_compaction_keeps_current_deadline_and_summary_tool_free(tmp_path, monkeypatch):
+    a, mod = agent(tmp_path, "https://api.openai.com/v1", model="gpt-6.3-astra", reasoning_effort="persistent")
+    cutoff = {"type": "reasoning_deadline", "deadline": "2027-01-01T00:00:00Z", "reason": "activated"}
+    a.items.insert(1, cutoff)
+    a.save_transcript()
+    requests = []
+
+    def scripted(request, url, headers, body, read_stream):
+        requests.append(body)
+        return {"status": "completed", "output": [say("checkpoint" if len(requests) == 1 else "finished")]}
+
+    monkeypatch.setattr(mod._providers, "_post", scripted)
+    assert a.run_turn(interactive=True) == ("replied", "finished")
+    summary, continuation = requests
+    assert summary["tools"] == [] and summary["reasoning"] == {"effort": "low"}
+    assert continuation["input"].count(cutoff) == 1
+    assert continuation["tools"][-1] == {"type": "clock"}
+
+
 def test_disabled_keeps_existing_behavior(tmp_path):
     server = FakeResponses([[say("normal reply")]])
     try:

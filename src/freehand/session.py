@@ -115,7 +115,8 @@ PLACES = {"region": (re.compile(r"[a-z]{2}(?:-[a-z]+)+-\d{1,2}"), "a region name
           "resource": (re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?"), "a resource name like my-resource"),
           "project": (re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]"), "a Google Cloud project ID like my-project")}
 # Context windows reported by GET /v1/models on the ChatGPT plan, 2026-10-11; the cache in models.json is preferred.
-CONTEXT_WINDOWS = {"gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000, "gpt-6.1-terra": 1050000,
+CONTEXT_WINDOWS = {"gpt-6.3-astra": 1050000, "gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000,
+                   "gpt-6.1-terra": 1050000,
                    "gpt-6.1-sol": 500000, "gpt-6-astra": 272000, "gpt-6-sol": 272000, "gpt-6-luna": 272000,
                    "gpt-5.6-sol": 272000, "gpt-5.6-terra": 272000, "gpt-5.6-luna": 272000,
                    # Anthropic documented model context windows, 2026-11
@@ -265,6 +266,8 @@ def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]
     """The reasoning efforts to offer for *model* (default: the config's) at the config's service: those the service
     publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say)."""
     name = str(model if model is not None else config.get("model") or "")
+    if providers.supports_persistent(config, name):
+        return [*modelmetadata.DEFAULT_EFFORTS, "persistent"]
     cached = modelmetadata.clean_efforts(models_cache().get("efforts"))
     found = modelmetadata.efforts([cached, modelmetadata.bundled_efforts()], config.get("api_base"), name)
     return list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
@@ -272,11 +275,13 @@ def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]
 
 def fit_effort(effort: Any, efforts: list[str]) -> Any:
     """The offered level nearest to *effort*, a higher one on a tie; thinking is never turned off in its place."""
+    if effort == "persistent" and effort not in efforts:
+        effort = DEFAULT_CONFIG["reasoning_effort"]
     if not efforts or effort in efforts:
         return effort
     levels = modelmetadata.LEVELS
     at = levels.index(effort) if effort in levels else levels.index(DEFAULT_CONFIG["reasoning_effort"])
-    choices = [e for e in efforts if e != "none"] or efforts
+    choices = [e for e in efforts if e not in ("none", "persistent")] or efforts
     return min(choices, key=lambda e: (abs(levels.index(e) - at), -levels.index(e)))
 
 
@@ -323,6 +328,8 @@ def save_session_setting(config: dict[str, Any], key: str, value: Any) -> None:
             if identity(config) != identity(data):
                 return
         data[key] = value
+        if key == "model" and data.get("reasoning_effort") == "persistent":
+            data["reasoning_effort"] = fit_effort("persistent", model_efforts(config, value))
         sync_connection(data)
         write_settings(data)
 

@@ -399,9 +399,10 @@ const effortName = (effort, offered) => (effort === "none" ? "Off"
 // and thinking is never turned off in place of a level.
 const LEVELS = ["none", "low", "medium", "high", "xhigh", "max"];
 function fitEffort(effort, offered) {
+  if (effort === "persistent" && !offered?.includes(effort)) effort = "high";
   if (!offered?.length || offered.includes(effort)) return effort;
   const at = LEVELS.includes(effort) ? LEVELS.indexOf(effort) : LEVELS.indexOf("high");
-  const on = offered.filter((e) => e !== "none"), choices = on.length ? on : offered;
+  const on = offered.filter((e) => e !== "none" && e !== "persistent"), choices = on.length ? on : offered;
   const far = (e) => Math.abs(LEVELS.indexOf(e) - at);
   return choices.reduce((best, e) => (far(e) < far(best) || (far(e) === far(best)
     && LEVELS.indexOf(e) > LEVELS.indexOf(best)) ? e : best));
@@ -2805,6 +2806,10 @@ async function loadOverview(cwd, current = () => true) {
     delete view.next.models_scope;
     keep("next", view.next);
   }
+  if (view.next?.reasoning_effort === "persistent" && (view.next.model || data.model) !== data.persistent_model) {
+    delete view.next.reasoning_effort;
+    keep("next", view.next);
+  }
   syncModels();
   const moved = view.cwd !== data.cwd;
   view.cwd = data.cwd;
@@ -4374,6 +4379,7 @@ function syncModels() {
   if (view.modelsContext === context) return false;
   view.modelsContext = context;
   view.models = null;
+  view.modelEfforts = {};
   view.modelsError = null;
   view.modelsLoading = null;
   if (document.querySelector(".pop.models")) closeMenus();
@@ -4457,6 +4463,9 @@ const chooseConnectionModel = guard(async (connection, model) => {
   closeMenus();
   const data = await loadOverview();                // the new default's models and scope, before the pick is set
   chooseNext("model", model, data.models_scope);    // the pick's own answer: a newer reload cannot take it away
+  if (effortNow() === "persistent" && model !== data.persistent_model) {
+    chooseNext("reasoning_effort", fitEffort("persistent", effortsFor(model)));
+  }
   rememberModel(model, connection.id);
   toast(hasDefault ? `New conversations will use ${connection.name} with ${model}`
     : `Saved ${model} as ${connection.name}'s default; new conversations will use ${connection.name}`);
@@ -4474,6 +4483,9 @@ const effortNow = () => (view.state ? view.state.pending?.reasoning_effort || vi
 // and every listed model; any other name (typed, or behind a gateway) is offered every level but "none".
 function effortsFor(model) {
   if (view.state && model === modelNow() && view.state.efforts) return view.state.efforts;
+  if (!view.state && model && model === view.overview?.persistent_model) {
+    return [...view.overview.default_efforts, "persistent"];
+  }
   if (view.modelEfforts?.[model]) return view.modelEfforts[model];
   if (!view.state && model === view.overview?.model && view.overview?.efforts) return view.overview.efforts;
   return view.overview?.default_efforts || ["low", "medium", "high", "xhigh", "max"];
@@ -4703,14 +4715,18 @@ function pickModelAndEffort() {
     row.setAttribute("aria-label", "Reasoning effort");
     const offered = effortsFor(modelNow());
     if (!offered.length) row.append(el("span", "sub", "Set by the model"));
+    efforts.append(row);
     for (const effort of offered) {
       const button = el("button", effort === effortNow() ? "on" : "", effortName(effort, offered));
       button.type = "button";
       button.setAttribute("aria-pressed", String(effort === effortNow()));
       button.addEventListener("click", () => { closeMenus(); setEffort(effort); });
-      row.append(button);
+      if (effort === "persistent") {
+        button.classList.add("persistent");
+        button.append(el("small", "", "Up to 24h · May use more tokens"));
+        efforts.append(button);
+      } else row.append(button);
     }
-    efforts.append(row);
   }
   pop.append(search, list, efforts);
   const place = () => {

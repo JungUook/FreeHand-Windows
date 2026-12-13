@@ -44,6 +44,23 @@ freehand
 다른 사용자와 공유하는 폴더를 홈으로 지정하면 세션 기록 등에 접근할 수 있으므로 개인 폴더를 사용하세요.
 `freehand doctor`로 홈과 인증 파일의 권한을 확인할 수 있습니다. 기존 폴더의 공유 설정은 자동으로 바뀌지 않습니다.
 
+## GPT 추론 설정
+
+**Settings → Models → 연결 선택 → Thinking**에서 새 대화의 기본값을 정합니다.
+대화창에서는 입력란 옆 모델 이름을 눌러 모델과 추론 강도를 고릅니다.
+지원 모델에서는 **Extra high**(`xhigh`)와 **Max**(`max`)를 선택할 수 있습니다.
+
+OpenAI Responses 연결에서 **GPT-6.3 Astra**를 선택하면 **Persistent**도 표시됩니다.
+이 [베타 모드](https://developers.openai.com/api/docs/guides/persistent-reasoning)는 고정 추론 강도 대신
+최대 24시간의 기한을 사용합니다. 토큰 사용량과 비용이 늘 수 있습니다. 작업 중에는 로컬 서비스를 유지하세요.
+기한이 끝나면 자동 연장하지 않고 멈춥니다.
+
+```powershell
+freehand --model gpt-6.3-astra --effort persistent
+```
+
+터미널에서 `/effort max`를 입력하면 고정 강도로 돌아갑니다.
+
 ## 셸과 경로
 
 - 모델의 명령과 `!` 명령은 Git Bash에서 수행됩니다. Bash에서는 `E:\내 작업`을 `'/e/내 작업'`으로 쓸 수 있습니다.

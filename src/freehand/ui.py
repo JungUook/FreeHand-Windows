@@ -3113,6 +3113,8 @@ def effort_label(effort: Any, offered: list[str]) -> str:
     """How a level is called: "none" is thinking off, and a model that only turns thinking on or off has on/off."""
     if effort == "none":
         return "off"
+    if effort == "persistent":
+        return "persistent (up to 24h, may use more tokens)"
     return "on" if offered == ["none", "high"] and effort == "high" else str(effort)
 
 

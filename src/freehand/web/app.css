@@ -61,6 +61,8 @@ stroke='%239b9ba4' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='ro
 select { -webkit-appearance: none; appearance: none; cursor: pointer; background-repeat: no-repeat;
          background-position: right 9px center; background-size: 12px 12px; background-image: var(--chevron); }
 select:focus-visible { outline: none; border-color: var(--muted); box-shadow: var(--ring); }
+/* Windows can paint a native popup on white when a dark select uses a translucent fill. */
+select option, select optgroup { color: var(--ink); background-color: var(--raised); }
 [hidden] { display: none !important; }
 html, body { height: 100%; margin: 0; }
 body { background: var(--bg); color: var(--ink); font: 14px/1.55 var(--sans); -webkit-font-smoothing: antialiased; }
@@ -662,7 +664,8 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 .pop.branches-menu .branch-list { min-height: 0; max-height: 320px; overflow-y: auto; overscroll-behavior: contain; }
 .pop.branches-menu .empty { color: var(--muted); font-size: 13px; padding: 10px; margin: 0; }
 /* the model chip's panel: a search, the models, the effort */
-.pop.models { width: min(340px, calc(100vw - 16px)); padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+.pop.models { width: min(340px, calc(100vw - 16px)); padding: 6px; display: flex; flex-direction: column; gap: 4px;
+              color: var(--ink); }
 .pop.models input { width: 100%; padding: 7px 10px; border: 1px solid var(--hair); border-radius: 7px;
                     background: var(--bg); color: var(--ink); font: inherit; font-size: 13px; outline: none; }
 .pop.models input:focus { border-color: var(--muted); box-shadow: var(--ring); }
@@ -689,6 +692,9 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
                           color: var(--muted); }
 .pop.models .seg button:hover { background: none; color: var(--ink); }
 .pop.models .seg button.on { background: var(--raised); color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,.18); }
+.pop.models .persistent { margin-top: 5px; justify-content: space-between; padding: 6px 8px; }
+.pop.models .persistent small { color: var(--muted); }
+.pop.models .persistent.on { background: var(--fill); box-shadow: inset 0 0 0 1px var(--accent); }
 
 /* ---- the drawer: diffs, the model's context ---- */
 #drawer { border-left: 1px solid var(--hair); background: var(--bg); display: flex; flex-direction: column;
@@ -1340,9 +1346,10 @@ dialog.settings .appearance-row > span { flex: 1; font-weight: 500; }
 
 /* controls in a row: pills of one height */
 dialog.settings select { height: var(--set-h); min-width: 160px; max-width: 280px; padding: 0 34px 0 12px;
-  border: 0; border-radius: 10px; background-color: var(--fill); background-position: right 14px center;
+  border: 0; border-radius: 10px; background-color: color-mix(in srgb, var(--ink) 6%, var(--bg));
+  background-position: right 14px center;
   color: var(--ink); font-size: 13.5px; flex: none; cursor: pointer; transition: background-color .12s ease; }
-dialog.settings select:hover { background-color: var(--fill-strong); }
+dialog.settings select:hover { background-color: color-mix(in srgb, var(--ink) 11%, var(--bg)); }
 dialog.settings :is(input[type="text"], input[type="number"], input[type="password"], input[type="url"]) {
   width: 280px; max-width: 100%; height: var(--set-h); margin: 0; padding: 0 12px; flex: none;
   border: 1px solid transparent; border-radius: 10px; background: var(--fill); color: var(--ink); font-size: 13.5px;

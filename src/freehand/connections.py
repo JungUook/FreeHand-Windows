@@ -12,7 +12,7 @@ import urllib.error
 
 from freehand import session
 from freehand.runtime import auth, providers
-from freehand.workbench import WorkbenchError, endpoint, require, validate_advanced
+from freehand.workbench import WorkbenchError, endpoint, require, validate_advanced, validate_persistent
 
 
 def config_of(settings: dict) -> dict:
@@ -135,10 +135,17 @@ def service_preset(name: str, spec: dict) -> dict:
 def overview() -> dict:
     data = materialize(session.read_settings())
     presets = [service_preset(name, spec) for name, spec in session.SERVICES.items()]
-    items = [{"id": cid, "name": p["name"], "config": p["config"], "credential": credential(p["config"]),
-              "default_model": session.DEFAULT_MODELS.get(p["config"].get("provider") or providers.RESPONSES),
-              "models": p.get("models") if isinstance(p.get("models"), list) else None}
-             for cid, p in data["connections"].items()]
+    items = []
+    for cid, profile in data["connections"].items():
+        config = profile["config"]
+        provider = providers.get(config.get("provider") or providers.RESPONSES)
+        default = session.DEFAULT_MODELS.get(provider.name)
+        model = config.get("model") or default
+        route = session.gateway_route(model, config["gateway"]) if model and config.get("gateway") else {}
+        cfg = {"api_base": provider.api_base, **config, **route}
+        items.append({"id": cid, "name": profile["name"], "config": config, "credential": credential(config),
+                      "default_model": default, "efforts": session.model_efforts(cfg, model),
+                      "models": profile.get("models") if isinstance(profile.get("models"), list) else None})
     presets[:0] = [
         {"id": "custom", "name": "Custom compatible service", "config": {"provider": providers.CHAT,
          "auth": "api_key"}},
@@ -160,6 +167,7 @@ def validate(config: Any) -> dict:
     validate_advanced(config)
     config = {k: deepcopy(v) for k, v in config.items() if v is not None}
     config.setdefault("provider", providers.RESPONSES)
+    validate_persistent(config)
     require(config.get("auth") != "none" or config["provider"] != providers.ANTHROPIC,
             "Anthropic Messages currently requires an API key; use an API-key connection.")
     if config["provider"] == providers.COPILOT:

@@ -17,7 +17,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from freehand import __version__, limits, session, workbench_state
-from freehand.runtime import auth, filelock, shellenv
+from freehand.runtime import auth, filelock, providers, shellenv
 from freehand.terminals import Terminal
 
 
@@ -236,6 +236,15 @@ ADVANCED = {"provider", "model", "api_base", "api_key_env", "auth", "reasoning_e
             "context_window", "max_output_tokens", "model_options", "service_tier"}
 
 
+def validate_persistent(config: dict) -> None:
+    """Validate the complete route, including per-model settings inherited from an earlier save."""
+    choices = [(config.get("model"), config), *(config.get("model_options") or {}).items()]
+    for model, options in choices:
+        if options.get("reasoning_effort") == "persistent":
+            require(providers.supports_persistent(config, model),
+                    "Persistent reasoning requires GPT-6.3 Astra on OpenAI Responses.")
+
+
 def validate_advanced(values: dict) -> None:
     for key, value in values.items():
         if value is None:
@@ -260,7 +269,6 @@ def validate_advanced(values: dict) -> None:
             require(isinstance(key_env, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_env),
                     "Choose the environment variable containing the gateway key.")
         elif key == "provider":
-            from freehand.runtime import providers
             require(value in providers.PROVIDERS, "Unknown provider.")
         elif key == "auth":
             require(value in ("auto", "chatgpt", "api_key", "google", "none"), "Unknown authentication method.")
@@ -579,6 +587,7 @@ class Workbench:
                         settings.pop(key, None)
                     else:
                         settings[key] = value
+                validate_persistent(settings)
                 session.sync_connection(settings)
                 session.write_settings(settings)
             return {"ok": True}

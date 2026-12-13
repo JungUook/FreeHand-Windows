@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from freehand import session, ui
+from freehand import server, session, ui
 from freehand.runtime import auth
 import test_web_e2e as e2e
 import test_workbench as wb
@@ -26,6 +26,61 @@ def offline_discovery(monkeypatch):
 def open_models(page):
     page.eval("void openSettings('account', 'advanced')")
     page.wait_for("Boolean(document.querySelector('[data-section=models] input[aria-label=\"Default model\"]'))")
+
+
+def open_astra_connection(client, chrome_page):
+    session.save_setting("model", "gpt-6.3-astra")
+    session.save_setting("auth", "chatgpt")
+    chrome_page.navigate(server.address(client.httpd, client.hub))
+    chrome_page.wait_for("Boolean(view.overview) && Boolean(window.freehandWorkbench)")
+    chrome_page.eval("void openSettings('account')")
+    chrome_page.wait_for("Boolean(document.querySelector('#dialog .service-grid'))")
+    chrome_page.eval("[...document.querySelectorAll('#dialog button')].find(b => b.textContent === 'Cancel').click()")
+
+
+def test_native_model_options_have_opaque_contrasting_colours_in_both_themes(client, chrome_page):
+    open_astra_connection(client, chrome_page)
+    selector = "#dialog .conn-sub select[aria-label=Model] option"
+    chrome_page.wait_for(f"document.querySelectorAll('{selector}').length > 1")
+    for theme in ("dark", "light"):
+        chrome_page.eval(f"applyTheme('{theme}')")
+        colours = chrome_page.eval(f"[...document.querySelectorAll('{selector}')].map(o => "
+                                   "[getComputedStyle(o).color, getComputedStyle(o).backgroundColor])")
+        def luminance(colour):
+            assert colour.startswith("rgb("), (theme, colour)
+            channels = [int(c) / 255 for c in colour[4:-1].split(",")]
+            return sum(w * (c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4)
+                       for c, w in zip(channels, (.2126, .7152, .0722)))
+
+        for ink, background in colours:
+            text, fill = luminance(ink), luminance(background)
+            assert (text > fill) == (theme == "dark")
+            assert (max(text, fill) + .05) / (min(text, fill) + .05) >= 4.5
+
+
+def test_settings_and_composer_offer_astra_reasoning_and_drop_persistent_on_switch(client, chrome_page):
+    open_astra_connection(client, chrome_page)
+    page = chrome_page
+    picker = "document.querySelector('#dialog .conn-sub select[aria-label=Thinking]')"
+    page.wait_for("Boolean(document.querySelector('#dialog .conn-sub select[aria-label=Model]'))")
+    assert page.eval(f"[...{picker}.options].map(o => o.value)") == [
+        "", "low", "medium", "high", "xhigh", "max", "persistent"]
+    page.eval(f"const p = {picker}; p.value = 'persistent'; p.dispatchEvent(new Event('change'))")
+    page.wait_for("view.overview.reasoning_effort === 'persistent'")
+    assert session.read_settings()["reasoning_effort"] == "persistent"
+    page.eval("$('dialog').close(); $('model').click()")
+    page.wait_for("Boolean(document.querySelector('.pop.models .efforts'))")
+    mode = "document.querySelector('.pop.models .persistent')"
+    assert page.eval(f"{mode}.getAttribute('aria-pressed')") == "true"
+    page.eval("[...document.querySelectorAll('.pop.models .seg button')].find(b => b.textContent === 'Max').click()")
+    assert page.eval("effortNow()") == "max"
+    page.eval("$('model').click()")
+    page.eval(f"{mode}.click()")
+    assert page.eval("effortNow()") == "persistent"
+    page.eval("void chooseModel('gpt-6.2-astra')")
+    assert page.eval("effortNow()") == "high"
+    page.eval("$('model').click()")
+    assert page.eval(f"Boolean({mode})") is False
 
 
 def fill(page, label, value):

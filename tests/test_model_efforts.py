@@ -3,13 +3,115 @@ from __future__ import annotations
 
 import pytest
 
-from freehand import cli, modelmetadata, session, ui
-from freehand.runtime import auth, providers
+from freehand import cli, connections, modelmetadata, session, ui
+from freehand.runtime import agent, auth, providers
+from fakes import call, make_session, meta, say, transcript
 from test_provider_conformance import _dummy_agent
 import test_workbench as wb
 
 client = wb.client
 KIMI = "https://api.moonshot.ai/v1"
+ASTRA = "gpt-6.3-astra"
+
+
+@pytest.mark.parametrize("tokens, rates", [(272000, (8, .40, 10, 40)), (272001, (16, .80, 20, 60))])
+def test_astra_estimate_changes_above_the_long_context_threshold(tmp_path, tokens, rates):
+    run = agent.Agent(make_session(tmp_path, auth.RESOURCE, model=ASTRA, pricing_per_token=None))
+    run.start()
+    run.account({"usage": {"input_tokens": tokens, "output_tokens": 500,
+                           "input_tokens_details": {"cached_tokens": 1000, "cache_write_tokens": 2000}}})
+    plain, cached, write, output = rates
+    expected = ((tokens - 3000) * plain + 1000 * cached + 2000 * write + 500 * output) / 1e6
+    assert run.meta["cost_known"] and run.meta["cost_usd"] == pytest.approx(expected)
+    assert session.context_window(ASTRA) == 1050000
+
+
+@pytest.mark.parametrize("effort", ["xhigh", "max", "persistent"])
+def test_astra_cli_and_connection_choices(tmp_path, monkeypatch, effort):
+    seen = []
+
+    def run_print(task, cwd, overrides, *args, **kwargs):
+        seen.append(session.new_config(cwd, interactive=False, overrides=overrides))
+        return 0
+
+    monkeypatch.setattr(cli, "run_print", run_print)
+    assert cli.main(["--model", ASTRA, "--effort", effort, "-p", "hi"]) == 0
+    assert seen[0]["reasoning_effort"] == effort
+    session.save_setting("model", ASTRA)
+    assert connections.overview()["items"][0]["efforts"] == ["low", "medium", "high", "xhigh", "max", "persistent"]
+    assert session.fit_effort("none", session.model_efforts(seen[0])) == "low"
+
+
+def test_persistent_is_opt_in_and_limited_to_openai_responses(client, monkeypatch):
+    session.save_setting("model", ASTRA)
+    sid = wb.create(client)
+    url = f"/api/sessions/{sid}/config"
+    pick = {"key": "reasoning_effort", "value": "persistent"}
+    assert client.request(url, pick)[0] == 200
+    assert session.read_settings()["reasoning_effort"] == "persistent"
+    changed = client.request(url, {"key": "model", "value": "gpt-6.2-astra"})[1]["state"]
+    assert changed["reasoning_effort"] == "high" and "persistent" not in changed["efforts"]
+    assert client.request(url, pick)[0] == 409
+    assert session.read_settings().get("reasoning_effort") != "persistent"
+    monkeypatch.setattr(cli, "run_print", lambda *a, **kw: pytest.fail("must not make a request"))
+    assert cli.main(["--model", "gpt-6.2-astra", "--effort", "persistent", "-p", "hi"]) == 2
+    assert "persistent" not in session.model_efforts({"provider": providers.CHAT, "api_base": auth.RESOURCE}, ASTRA)
+    assert "persistent" not in session.model_efforts({"api_base": "https://gateway.example/v1"}, ASTRA)
+    assert session.fit_effort("persistent", []) == "high"
+
+
+@pytest.mark.parametrize("plan", [True, False])
+def test_persistent_replays_timing_phase_and_encrypted_reasoning_without_fixed_effort(plan):
+    api = providers.Responses()
+    a = _dummy_agent(ASTRA, effort="persistent")
+    assert providers.stall_timeout(a) == 86400 and providers.response_timeout(a) == 300
+    timing = [{"type": "reasoning_deadline", "id": "rd_1", "deadline": "2027-01-01T00:00:00Z", "reason": "activated"},
+              {"type": "current_time_reminder", "id": "ctr_1", "current_time": "2026-12-31T00:01:00Z"},
+              {"type": "clock_call", "id": "cc_1", "call_id": "tick"},
+              {"type": "clock_call_output", "id": "cco_1", "call_id": "tick", "output": "2026-12-31T00:02:00Z"}]
+    output = [*timing, {"type": "reasoning", "id": "r", "encrypted_content": "opaque"},
+              {**say("Checking"), "phase": "commentary"}, call("bash", 1, command="echo ok")]
+    items, calls, _ = api.digest({"output": output})
+    assert len(calls) == 1 and calls[0]["name"] == "bash"
+    a.items = [*items, api.tool_result(calls[0]["call_id"], "ok")]
+    for _ in range(2):
+        body = api.body(a, plan)
+        assert body["reasoning"] == {"experimental": {"persistent": {"deadline": "24h"}}}
+        assert body["tools"] == [*a.tools, {"type": "clock"}] and len(a.tools) == 1
+        assert body["store"] is False and body["include"] == ["reasoning.encrypted_content"]
+        assert body["input"][:4] == timing
+        assert body["input"][4]["encrypted_content"] == "opaque"
+        assert body["input"][5]["phase"] == "commentary"
+    a.cfg["reasoning_effort"] = "max"
+    assert providers.stall_timeout(a) == 300 * providers.KEEPALIVE_GRACE
+    fixed = api.body(a, plan)
+    assert fixed["reasoning"] == {"effort": "max"} and fixed["tools"] == a.tools
+    assert fixed["input"][0]["type"] == "reasoning" and a.items[:4] == timing
+
+
+def test_persistent_deadline_stops_without_retry_or_tool_execution(tmp_path, monkeypatch):
+    h = make_session(tmp_path, auth.RESOURCE, model=ASTRA, reasoning_effort="persistent", max_turns=2)
+    run = agent.Agent(h)
+    replies = []
+
+    def expired():
+        replies.append(1)
+        return {"status": "incomplete", "incomplete_details": {"reason": "reasoning_deadline_exceeded"},
+                "output": [say("Partial answer"), call("bash", 1, command="echo unused")]}
+
+    monkeypatch.setattr(run, "call_model", expired)
+    assert run.run() == 1
+    assert len(replies) == 1 and "deadline" in meta(h)["finish_summary"].lower()
+    assert meta(h)["tool_calls"] == 0 and not providers.Responses().open_calls(transcript(h))
+    assert any(it.get("role") == "assistant" for it in transcript(h))
+
+
+def test_persistent_advanced_validation_checks_actual_endpoint_and_model(client):
+    options = {ASTRA: {"reasoning_effort": "persistent"}}
+    assert wb.post(client, "advanced", values={"model_options": options})[0] == 200
+    assert wb.post(client, "advanced", values={"provider": providers.CHAT})[0] == 400
+    assert wb.post(client, "connection", name="Other", config={
+        "model": ASTRA, "api_base": "https://other.example/v1", "reasoning_effort": "persistent"})[0] == 400
 
 
 def use_kimi(model="kimi-k3.1-pro", effort=None):
