@@ -3957,7 +3957,7 @@ function withFiles(text, files) {
     const longest = Math.max(2, ...[...f.text.matchAll(/`+/g)].map((m) => m[0].length));
     const fence = "`".repeat(longest + 1);
     const lang = (f.name.match(/\.(\w+)$/) || [])[1] || "";
-    return `${f.name}:\n${fence}${lang.toLowerCase()}\n${f.text.replace(/\n$/, "")}\n${fence}`;
+    return `${f.name}:\n${fence}${lang.toLowerCase()}\n${f.text.replace(/\r\n/g, "\n").replace(/\n$/, "")}\n${fence}`;
   });
   return [text, ...blocks].filter(Boolean).join("\n\n");
 }

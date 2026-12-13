@@ -54,7 +54,8 @@ Freehand 得分最高、成本最低，平均耗时也最短。
 ## 安装
 
 支持平台：**macOS 和 Linux**。命令行和 Web 界面也可在 WSL2 的 Linux 环境中运行。
-**原生 Windows：coming soon（即将支持）。** 桌面构建面向 macOS（Apple Silicon 和 Intel）及 Linux（x64），
+**本分支包含 Windows x64 本地移植版，请参阅 [Windows 安装说明](docs/windows.ko.md)。**
+ 桌面构建面向 macOS（Apple Silicon 和 Intel）及 Linux（x64），
 构建说明见 [desktop/README.md](desktop/README.md)。
 
 在 macOS 或 Linux 上安装：

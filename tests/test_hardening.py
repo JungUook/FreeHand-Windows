@@ -400,7 +400,7 @@ def test_trash_keeps_the_session_lock_until_the_folder_has_moved(has_lock_file, 
     if has_lock_file:
         lock.touch()
     held = []
-    real_move = shutil.move
+    real_move = os.rename if os.name == "nt" else shutil.move
 
     def move(src, dst):
         with open(lock, "a+") as f:                               # what a turn starting in another Freehand does
@@ -412,7 +412,10 @@ def test_trash_keeps_the_session_lock_until_the_folder_has_moved(has_lock_file, 
                 held.append(True)
         return real_move(src, dst)
 
-    monkeypatch.setattr(shutil, "move", move)
+    if os.name == "nt":
+        monkeypatch.setattr(os, "rename", move)
+    else:
+        monkeypatch.setattr(shutil, "move", move)
     assert session.trash(folder).is_dir()
     assert held == [True]
 

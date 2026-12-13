@@ -19,7 +19,7 @@ from typing import Any, Iterator
 from freehand.runtime import filelock as fcntl
 
 from freehand import modelmetadata
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, providers, shellenv
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
@@ -600,13 +600,13 @@ def project_path(info: dict[str, Any]) -> str | None:
 
 def info(d: Path) -> dict[str, Any]:
     try:
-        data = json.loads((d / "session.json").read_text(encoding="utf-8"))
+        data = json.loads(fcntl.read_text(d / "session.json"))
     except (FileNotFoundError, ValueError):
         return {}
     if not isinstance(data, dict):
         return {}
     try:
-        meta = json.loads((d / ".state" / "meta.json").read_text(encoding="utf-8"))
+        meta = json.loads(fcntl.read_text(d / ".state" / "meta.json"))
     except (FileNotFoundError, ValueError):
         meta = {}
     if not isinstance(meta, dict):
@@ -615,7 +615,7 @@ def info(d: Path) -> dict[str, Any]:
     data["updated"] = (d / ".state" / "meta.json").stat().st_mtime if meta else (d / "session.json").stat().st_mtime
     # when the person last sent a message: what lists are ordered by, so a session does not move while it works
     try:
-        records = json.loads((d / "messages.json").read_text(encoding="utf-8"))
+        records = json.loads(fcntl.read_text(d / "messages.json"))
         data["asked"] = float(records[-1]["time"]) if records else 0.0
         data["has_messages"] = bool(records)
     except (FileNotFoundError, ValueError, KeyError, TypeError, IndexError):
@@ -630,7 +630,7 @@ def info(d: Path) -> dict[str, Any]:
 def _transcript_items(d: Path) -> list[dict[str, Any]]:
     """Read transcript.json whether wrapped in {"items": [...]} or edited as a bare list."""
     try:
-        data = json.loads((d / "transcript.json").read_text(encoding="utf-8"))
+        data = json.loads(fcntl.read_text(d / "transcript.json"))
     except (FileNotFoundError, ValueError, OSError):
         return []
     items = data.get("items") if isinstance(data, dict) else data
@@ -709,7 +709,7 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
         shutil.copy2(d / "log" / "journal.jsonl", new / "log" / "journal.jsonl")
     meta = {}
     try:
-        meta = json.loads((d / ".state" / "meta.json").read_text(encoding="utf-8"))
+        meta = json.loads(fcntl.read_text(d / ".state" / "meta.json"))
     except (FileNotFoundError, ValueError):
         pass
     if rewind_users is not None:                    # what came after, taken back as a rewind takes it back
@@ -718,7 +718,7 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
                                 "users": rewind_users}) + "\n")
     if messages is None:
         try:
-            messages = json.loads((d / "messages.json").read_text(encoding="utf-8"))
+            messages = json.loads(fcntl.read_text(d / "messages.json"))
         except (FileNotFoundError, ValueError):
             messages = []
     _atomic_write_json(new / "messages.json", messages)
@@ -759,13 +759,23 @@ def _move_to_trash(d: Path) -> Path:
         target = target.with_name(f"{d.name}-{int(time.time())}")
     # Write the timestamp before the session becomes visible to gc.
     (d / TRASHED_AT).touch()
-    shutil.move(str(d), str(target))
+    if os.name == "nt":
+        # A background process may still hold a tool output. Never let shutil.move copy then partially delete it.
+        try:
+            os.rename(d, target)
+        except OSError as exc:
+            (d / TRASHED_AT).unlink(missing_ok=True)
+            if isinstance(exc, PermissionError):
+                raise RuntimeError("The session is still in use. Close its background commands and retry.") from exc
+            raise
+    else:
+        shutil.move(str(d), str(target))
     return target
 
 
 def set_title(d: Path, title: str) -> None:
     path = d / "session.json"
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(fcntl.read_text(path))
     data["title"] = title
     _atomic_write_json(path, data)
 
@@ -787,14 +797,14 @@ def auto_title(d: Path) -> str | None:
 
     from freehand import export
     from freehand.runtime.agent import Agent
-    if json.loads((d / "session.json").read_text(encoding="utf-8")).get("title"):
+    if json.loads(fcntl.read_text(d / "session.json")).get("title"):
         return None
     entries = list(export.timeline(d))
     asked = next((e["text"] for e in entries if e["kind"] == "user" and not e.get("queued")), "").strip()
     said = next((e["text"] for e in entries if e["kind"] == "assistant"), "").strip()
     if not asked:
         return None
-    cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+    cfg = json.loads(fcntl.read_text(d / "config.json"))
     with tempfile.TemporaryDirectory(prefix="freehand-title-") as td:
         h = Path(td) / "title"
         h.mkdir()
@@ -812,7 +822,7 @@ def auto_title(d: Path) -> str | None:
         except Exception:  # noqa: BLE001  -- a name is a nicety: any failure leaves the session as it was
             return None
     title = clean_title(reply)
-    if not title or calls or json.loads((d / "session.json").read_text(encoding="utf-8")).get("title"):
+    if not title or calls or json.loads(fcntl.read_text(d / "session.json")).get("title"):
         return None                                   # named by the person meanwhile: theirs stays
     set_title(d, title)
     return title
@@ -833,7 +843,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
     meta = s.get("meta") or {}
     cfg: dict[str, Any] = {}
     try:
-        cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+        cfg = json.loads(fcntl.read_text(d / "config.json"))
     except (FileNotFoundError, ValueError):
         pass
     out = [f"# {s.get('title') or d.name}", "",
@@ -909,20 +919,29 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
     return "\n".join(out)
 
 
+def folder_key(value: str | Path) -> str:
+    if os.name != "nt" or not value:
+        return str(value)
+    from freehand.windows_tools import remote
+    return os.path.normcase(str(value) if remote(value) else os.path.realpath(value))
+
+
 def for_cwd(cwd: Path, interactive_only: bool = True) -> list[dict[str, Any]]:
     """Sessions started in *cwd* (the interactive ones, unless told otherwise), most recently used first."""
     root = sessions_dir()
     if not root.is_dir():
         return []
     found = [info(d) for d in root.iterdir() if d.is_dir()]
-    return sorted((s for s in found if s.get("cwd") == str(cwd) and (s.get("turns") or s.get("has_messages"))
-                   and (s.get("interactive") or not interactive_only)), key=lambda s: s["asked"], reverse=True)
+    key = folder_key(cwd)
+    return sorted((s for s in found if folder_key(s.get("cwd") or "") == key
+                   and (s.get("turns") or s.get("has_messages")) and (s.get("interactive") or not interactive_only)),
+                  key=lambda s: s["asked"], reverse=True)
 
 
 # ---- context for the first message ------------------------------------------------------------------------------- #
 # Git run by Freehand itself in a folder nobody has looked at yet: a repository's own .git/config can name a command
 # (core.fsmonitor) that `git ls-files` or `git status` would run, so opening a folder would run code from it.
-GIT = ("git", "-c", "core.fsmonitor=false")
+GIT = (shellenv.git_executable(), "-c", "core.fsmonitor=false")
 
 
 def git_root(cwd: Path) -> Path | None:
@@ -942,7 +961,13 @@ def project_key(cwd: Path) -> str:
 def trust(cwd: Path) -> bool | None:
     """True or False once the person has said whether they trust this folder (`projects` in config.json), else None."""
     projects = load_settings().get("projects")
-    level = projects.get(project_key(cwd)) if isinstance(projects, dict) else None
+    if not isinstance(projects, dict):
+        return None
+    key = project_key(cwd)
+    level = projects.get(key)
+    if os.name == "nt" and key not in projects:
+        # Do not follow a previously trusted junction that may now point at a different directory.
+        level = next((v for k, v in projects.items() if os.path.normcase(k) == os.path.normcase(key)), None)
     # a value edited by hand into something else is asked about again, rather than stopping every session
     return {"trusted": True, "untrusted": False}.get(level) if isinstance(level, str) else None
 
@@ -973,12 +998,15 @@ def project_files(cwd: Path) -> list[Path]:
 def environment(cwd: Path) -> str:
     system = platform.system()
     os_name = f"macOS {platform.mac_ver()[0]}" if system == "Darwin" else f"{system} {platform.release()}"
+    from freehand.runtime.shellenv import bash_path
     shell = Path(os.environ.get("SHELL") or "sh").name
-    lines = [f"cwd: {cwd}", f"os: {os_name} ({platform.machine()})", f"shell: {shell} (commands run in bash -lc)",
+    command_shell = ("Git Bash (use forward slashes in paths and python for Python)" if os.name == "nt"
+                     else f"{shell} (commands run in bash -lc)")
+    lines = [f"cwd: {bash_path(cwd)}", f"os: {os_name} ({platform.machine()})", f"shell: {command_shell}",
              f"date: {time.strftime('%Y-%m-%d')}"]
     root = git_root(cwd)
     if root:
-        lines.append(f"git repository: {root}")
+        lines.append(f"git repository: {bash_path(root)}")
     return "\n".join(lines)
 
 
@@ -1073,9 +1101,8 @@ def own_command() -> str:
     else this interpreter (a source checkout, or a PATH without the installation's directory). The desktop app's
     bundled CLI is the program itself, not a Python that takes `-m`."""
     import shlex
-    import shutil
     import sys
-    found = shutil.which("freehand")
+    found = shellenv.which("freehand")
     if found and Path(found).resolve().parent == Path(sys.executable).parent:
         return "freehand"
     exe = shlex.quote(Path(sys.executable).as_posix())

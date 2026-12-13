@@ -24,6 +24,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from freehand.runtime.shellenv import git_executable
+
 TIMEOUT_S = 30
 # Left out of snapshots: a file larger than this (data, media, archives: rarely what a turn edits, and copying them
 # into every session cost seconds before the first model call and hundreds of megabytes per session), and what
@@ -32,7 +34,7 @@ MAX_FILE_BYTES = 1024 * 1024
 ALWAYS_LEFT_OUT = ["node_modules/", ".venv/", "venv/", "__pycache__/", "*.pyc", ".mypy_cache/", ".pytest_cache/",
                    ".ruff_cache/", ".tox/", ".DS_Store"]
 # The project's own .git/config is read by rev-parse here, and core.fsmonitor there would run a command it names.
-GIT = ("git", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false")   # paths as they are: 说明.md, not "\350…"
+GIT = (git_executable(), "-c", "core.fsmonitor=false", "-c", "core.quotePath=false")
 IDENTITY = ["-c", "user.name=freehand", "-c", "user.email=freehand@localhost", "-c", "commit.gpgsign=false"]
 
 

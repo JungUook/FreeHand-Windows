@@ -41,14 +41,33 @@ freehand
 세 인터페이스가 기본적으로 `%USERPROFILE%\.freehand`의 설정, 인증 정보, 세션을 공유합니다.
 별도 프로필을 사용하려면 앱을 완전히 종료하고 `$env:FREEHAND_HOME`을 다른 절대 경로로 지정한 뒤 같은 셸에서 실행하세요.
 인증 파일이나 웹 서버가 출력하는 접속 주소는 공유하지 마세요.
+다른 사용자와 공유하는 폴더를 홈으로 지정하면 세션 기록 등에 접근할 수 있으므로 개인 폴더를 사용하세요.
+`freehand doctor`로 홈과 인증 파일의 권한을 확인할 수 있습니다. 기존 폴더의 공유 설정은 자동으로 바뀌지 않습니다.
 
 ## 셸과 경로
 
 - 모델의 명령과 `!` 명령은 Git Bash에서 수행됩니다. Bash에서는 `E:\내 작업`을 `'/e/내 작업'`으로 쓸 수 있습니다.
 - Bash를 자동으로 찾지 못하면 PowerShell에서 `$env:FREEHAND_BASH = 'C:\Program Files\Git\bin\bash.exe'`로 지정하세요.
+- 자동으로 찾은 Git for Windows의 `bin/bash.exe`는 개인 프로필이 없으면 로그인 초기화를 생략합니다.
+  이때 앞쪽 검색 순서는 보통 `/mingw64/bin`, `/usr/bin`, `~/bin`입니다.
+  `.bash_profile`, `.bash_login`, `.profile`, `.bashrc` 중 하나라도 있거나 `FREEHAND_BASH`로 직접 지정하면
+  매 명령마다 로그인 셸을 거칩니다. 일반적인 순서는 `~/bin`, `/mingw64/bin`, `/usr/local/bin`, `/usr/bin`, `/bin`이며
+  개인 설정에 따라 달라집니다. `.bashrc`를 읽을지는 로그인 프로필의 설정을 따릅니다.
+- Python을 쓸 때는 `python`을 권장합니다. `python3`가 없거나 Microsoft Store 실행 별칭만 발견되면
+  명령을 실행하는 Git Bash와 그 자식 프로세스의 `PATH` 앞에 `python`을 호출하는 작은 스크립트를 둡니다.
+  `python3`, `env python3`, `xargs python3`, 자식 Bash, `#!/usr/bin/env python3`에서 동작합니다.
+  Windows 사용자 `PATH`는 변경하지 않습니다. 실제 `python`은 설치되어 있어야 합니다.
+- 작업 폴더와 파일 미리보기에는 로컬 드라이브 경로를 사용하세요. Windows 네트워크 공유와 장치 경로는
+  앱에서 링크를 열거나 이미지를 불러오는 과정에서 거부합니다. 직접 실행하는 명령은 계정 권한을 그대로 사용합니다.
 - 웹과 앱의 내장 터미널은 Windows ConPTY를 사용합니다. 직접 입력하는 터미널을 PowerShell로 바꾸려면
   `$env:FREEHAND_TERMINAL = 'powershell.exe'`를 설정하세요. PowerShell 7이 설치되어 있다면 `pwsh.exe`도 가능합니다.
   이미 실행 중인 백그라운드 서버가 있으면 작업을 마치고 서버도 종료한 뒤 새 설정으로 시작하세요.
+- 셸 훅은 Git Bash 문법으로 작성하세요. 예를 들어 `~/.freehand/hooks/check.sh`를 `pre_bash`에 등록하면
+  표준 입력으로 JSON 이벤트를 받고, 0이 아닌 종료 코드와 오류 메시지로 실행을 거절할 수 있습니다.
+  기존에 `cmd.exe` 내장 명령을 쓰는 훅은 `cmd.exe //c '명령'`으로 셸을 명시하세요.
+  Windows 실행 파일을 드라이브 절대 경로로 직접 지정하는 방식도 지원합니다.
+- 한글 출력은 UTF-8을 우선하고, 해석되지 않는 줄은 Windows OEM 코드 페이지로 읽습니다.
+  한 줄에 여러 인코딩이 섞이는 도구는 도구 자체의 UTF-8 출력 옵션을 권장합니다.
 - Git Bash에 없는 Linux 전용 실행 파일과 Linux 컨테이너 벤치마크에는 해당 도구나 컨테이너 환경이 별도로 필요합니다.
 
 ## 소스에서 설치하고 다시 빌드하기
@@ -69,6 +88,8 @@ Git for Windows와 uv를 준비하세요. 데스크톱을 빌드할 때는 Node.
 Windows 버전은 수동으로 업데이트합니다. 포팅 변경을 유지한 채 소스를 갱신한 후 다시 빌드하세요.
 
 ## 개발자 검증
+
+[Windows 포트 검토 및 검증 기록](windows-review.ko.md)에서 수정 항목과 전체 검사 범위를 확인할 수 있습니다.
 
 저장소 루트에서 다음 명령으로 한글 경로, 긴 명령, 하위 프로세스 정리, 대화 재개, HTML 내보내기,
 ConPTY와 로컬 서버를 검사할 수 있습니다. 테스트는 로컬 모의 응답을 사용합니다.

@@ -79,6 +79,19 @@ def pytest_runtest_makereport(item, call):
 
 
 @pytest.fixture(autouse=True)
+def close_stranded_prompts():
+    yield
+    if os.name == "nt":
+        # A failed assertion can bypass Driver.quit. Signal EOF before asyncio waits for the input executor.
+        import sys
+        if "repl_driver" in sys.modules:
+            for driver in list(sys.modules["repl_driver"].Driver.live):
+                if driver.thread.is_alive():
+                    driver.inp.close()
+                    driver.thread.join(2)
+
+
+@pytest.fixture(autouse=True)
 def isolated_home(tmp_path, monkeypatch):
     """Never read or write the real ~/.freehand (a real sign-in must not reach the fake servers)."""
     home = tmp_path / "freehand-home"

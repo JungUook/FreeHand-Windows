@@ -15,7 +15,7 @@ from typing import Any
 
 from freehand import __version__
 from freehand.runtime import agent as runtime
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, providers, shellenv
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DIST = "freehand-ai"                 # the distribution name; the command and the package are called freehand
@@ -738,7 +738,8 @@ def cmd_sessions(args: argparse.Namespace) -> int:
         return 0
     rows = session.all_sessions()
     if not args.all:
-        rows = [r for r in rows if r.get("cwd") == str(Path.cwd())]
+        key = session.folder_key(Path.cwd())
+        rows = [r for r in rows if session.folder_key(r.get("cwd") or "") == key]
     for r in rows[: args.limit]:
         m = r.get("meta") or {}
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["updated"]))
@@ -1025,14 +1026,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     print(f"Freehand {__version__} doctor ({sys.platform}, Python {sys.version.split()[0]})")
     # 1. Git (needed for /undo snapshots and @file indexing)
-    git_bin = shutil.which("git")
+    git_bin = shellenv.which("git.exe" if os.name == "nt" else "git")
     if git_bin:
         ver = subprocess.run([git_bin, "--version"], capture_output=True, text=True, timeout=5).stdout.strip()
         row(True, "git", ver)
     else:
         row(None, "git", "not found (/undo snapshots disabled)")
     # 2. Shell
-    from freehand.runtime import shellenv
     shell_bin = shellenv.shell_path()
     hint = "install Git for Windows" if os.name == "nt" else "no bash or sh on PATH"
     row(bool(shell_bin), "shell", shell_bin or hint)
@@ -1042,10 +1042,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     row(prob is None, "credentials",
         "configured" if prob is None else "not configured — run `freehand login` or set an API key")
     home = auth.home()
-    for fname in ("auth.json", "web.json"):
+    files = ("auth.json", "web.json")
+    for fname in (("", *files) if os.name == "nt" else files):
         fp = home / fname
         if fp.exists() and os.name == "nt":
-            row(None, fname, "Windows ACLs apply (check with icacls)")
+            from freehand.windows_tools import private_access
+            private = private_access(fp)
+            row(private, fname or "home", {True: "private Windows ACL", False: "shared ACL; use a private folder",
+                                          None: "could not verify permissions (check with icacls)"}[private])
         elif fp.exists():
             mode = stat.S_IMODE(fp.stat().st_mode)
             safe = (mode & 0o077) == 0
@@ -1058,7 +1062,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     clip = ("osascript" if sys.platform == "darwin" else shutil.which("wl-paste") or shutil.which("xclip") or "none")
     if os.name == "nt":
         clip = "Windows Clipboard"
-    row(True, "tools", f"editor={editor}, clipboard={clip}, node={'yes' if shutil.which('node') else 'no'}")
+    row(True, "tools", f"editor={editor}, clipboard={clip}, node={'yes' if shellenv.which('node') else 'no'}")
     # 5. Disk usage under ~/.freehand
     sizes = {name: _dir_bytes(home / name) for name in ("sessions", "trace", "snapshots", "trash", "web.log")}
     total = sum(sizes.values())
@@ -1145,8 +1149,8 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 if not target.exists() and repo.stat().st_mtime < cutoff:
                     remove(repo, f"snapshots/{repo.name} (missing workdir)")
                     continue
-            if not dry and shutil.which("git") and (repo / "HEAD").exists():
-                subprocess.run(["git", f"--git-dir={repo}", "gc", "--auto", "--quiet"],
+            if not dry and shellenv.which("git.exe" if os.name == "nt" else "git") and (repo / "HEAD").exists():
+                subprocess.run([session.GIT[0], f"--git-dir={repo}", "gc", "--auto", "--quiet"],
                                capture_output=True, timeout=60)
     # 5. Rotated web.log.*
     for old_log in sorted(home.glob("web.log.*")):
@@ -1208,7 +1212,7 @@ def main(argv: list[str] | None = None) -> int:
     if os.name == "nt":
         # Redirected streams default to the ANSI code page. Web, ACP, JSON and Git Bash exchange UTF-8.
         for stream in (sys.stdin, sys.stdout, sys.stderr):
-            if hasattr(stream, "reconfigure") and not stream.isatty():
+            if hasattr(stream, "reconfigure"):
                 stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(prog="freehand", description="An agent harness that leaves the decisions to the model. "
                                      "Run without a command for an interactive session in the current directory.")

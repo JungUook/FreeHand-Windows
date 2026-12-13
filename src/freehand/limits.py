@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
+from freehand.runtime import shellenv
 import subprocess
 import threading
 import time
@@ -40,11 +40,11 @@ _lock = threading.Lock()
 def find_codex() -> str | None:
     """The Codex CLI: on PATH, or where npm puts global programs, which a server started from the desktop (with the
     short PATH of a graphical session) would not find by PATH alone."""
-    found = shutil.which("codex")
+    found = shellenv.which("codex")
     if found:
         return found
     places = [Path.home() / ".local" / "bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")]
-    node = shutil.which("node")
+    node = shellenv.which("node")
     if node:
         places.insert(0, Path(os.path.realpath(node)).parent)
     for place in places:
@@ -54,10 +54,10 @@ def find_codex() -> str | None:
 
 
 def find_npm() -> str | None:
-    found = shutil.which("npm")
+    found = shellenv.which("npm")
     if found:
         return found
-    node = shutil.which("node")
+    node = shellenv.which("node")
     beside = Path(os.path.realpath(node)).parent / "npm" if node else None
     return str(beside) if beside and os.access(beside, os.X_OK) else None
 

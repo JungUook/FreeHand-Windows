@@ -146,8 +146,9 @@ class Store:
 
     def _write_private(self, path: Path, text: str) -> None:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        suffix = os.urandom(12).hex() if os.name == "nt" else str(os.getpid())
+        tmp = path.with_name(f".{path.name}.{suffix}.tmp")
+        fd = fcntl.private_output(tmp)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
             f.flush()
@@ -463,7 +464,8 @@ def google_credentials_file() -> Path | None:
     if named:
         return Path(named).expanduser()
     if os.name == "nt":
-        root = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming") / "gcloud"
+        default = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming") / "gcloud"
+        root = Path(os.environ.get("CLOUDSDK_CONFIG") or default)
     else:
         root = Path(os.environ.get("CLOUDSDK_CONFIG") or Path.home() / ".config" / "gcloud")
     found = root / "application_default_credentials.json"

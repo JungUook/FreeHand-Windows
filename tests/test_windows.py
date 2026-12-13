@@ -54,7 +54,7 @@ def test_session_replacement_while_another_window_reads(tmp_path):
     path = tmp_path / "세션.json"
     session._atomic_write_json(path, ["old"])
     with path.open("rb") as reader:
-        release = threading.Timer(.12, reader.close)
+        release = threading.Timer(2, reader.close)
         release.start()
         try:
             session._atomic_write_json(path, ["new"])
@@ -137,7 +137,9 @@ def test_cli_json_resume_and_export(tmp_path):
     work.mkdir()
     exe = os.environ.get("FREEHAND_TEST_CLI")
     argv = [exe] if exe else [sys.executable, "-m", "freehand"]
-    srv = FakeResponses([[call("bash", 1, command="echo 테스트 > result.txt")], [say("첫 응답")], [say("두 번째")]])
+    payload = "한글" * 6000 + r"\\test"
+    command = f"cat > result.txt <<'EOF'\n{payload}\nEOF\nenv python3 -c 'print(42)' >> result.txt"
+    srv = FakeResponses([[call("bash", 1, command=command)], [say("첫 응답")], [say("두 번째")]])
     session.write_settings({"api_base": srv.url, "api_key_env": "OFFLINE_MODEL",
                             "model": "offline", "session_titles": "off"})
 
@@ -152,7 +154,7 @@ def test_cli_json_resume_and_export(tmp_path):
         output = run("--json", "-p", "첫 번째")
         assert json.loads(output.splitlines()[-1])["type"] == "result"
         assert "첫 응답" in output
-        assert (work / "result.txt").read_text(encoding="utf-8").strip() == "테스트"
+        assert (work / "result.txt").read_text(encoding="utf-8").strip() == payload + "\n42"
         assert "두 번째" in run("-c", "-p", "다음")
         sessions = session.for_cwd(work, interactive_only=False)
         assert len(sessions) == 1
@@ -161,3 +163,489 @@ def test_cli_json_resume_and_export(tmp_path):
         assert "첫 응답" in html and "두 번째" in html
     finally:
         srv.close()
+
+
+@pytest.mark.parametrize("length", [8150, 8250, 12000, 20000, 31000, 40000])
+def test_command_survives_msys_argument_limits(tmp_path, length):
+    data = "a" * length
+    rc, text = inputs.run_shell("printf '%s' '" + data + "'", tmp_path, max_chars=50000)
+    assert rc == 0 and text == data
+
+
+def test_heredoc_and_concurrent_shells(tmp_path, monkeypatch):
+    import tempfile
+    from concurrent.futures import ThreadPoolExecutor
+    temp = tmp_path / "임시 폴더"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+
+    def write(n):
+        text = "한글" * 6000 + str(n)
+        assert inputs.run_shell(f"cat > {n} <<'EOF'\n{text}\nEOF", tmp_path) == (0, "")
+        assert (tmp_path / str(n)).read_bytes() == (text + "\n").encode()
+
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(write, range(3)))
+    assert not list(temp.iterdir())
+
+
+@pytest.mark.parametrize("command", [
+    r"printf '%s\n' 'a\\b'",
+    r"sed 's/\\/\//g' <<< 'a\b\c'",
+    r"grep -c 'foo\\.bar' <<< 'foo\.bar'",
+    r"""python -c 'import re; print(re.sub(r"\\.", "!", "a.b"))'""",
+    r"""printf '%s\n' 'json: {"k": "v\\n"}'""",
+    r"""echo 'x' | awk '{ print "a\\tb" }'""",
+])
+def test_script_and_command_have_identical_quoting(tmp_path, command):
+    script = tmp_path / "reference.sh"
+    script.write_bytes(command.encode())
+    result = subprocess.run([shellenv.shell_path(), script.as_posix()], cwd=tmp_path, capture_output=True, check=True)
+    assert inputs.run_shell(command, tmp_path) == (0, result.stdout.decode().replace("\r\n", "\n"))
+
+
+def test_indirect_python3_even_when_a_store_alias_is_first(tmp_path, monkeypatch):
+    stub = tmp_path / "WindowsApps"
+    stub.mkdir()
+    (stub / "python3").write_bytes(b"#!/bin/sh\nexit 49\n")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(stub), str(Path(sys.executable).parent), os.environ["PATH"]]))
+    script = tmp_path / "indirect"
+    script.write_bytes(b"#!/usr/bin/env python3\nprint(42)\n")
+    command = """set -e
+python3 -c 'print(42)'
+env python3 -c 'print(42)'
+echo x | xargs -I{} python3 -c 'print(42)'
+bash -c "python3 -c 'print(42)'"
+./indirect"""
+    assert inputs.run_shell(command, tmp_path) == (0, "42\n" * 5)
+
+
+def test_git_bash_context_login_and_diagnostics(tmp_path, monkeypatch):
+    monkeypatch.delenv("SHELL", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    intro = session.environment(tmp_path)
+    assert "shell: Git Bash" in intro and "python" in intro
+    assert "cwd: /" in intro and "\\" not in intro.splitlines()[0]
+    assert inputs.run_shell("echo $0; if read x; then exit 1; fi", tmp_path) == (0, "bash\n")
+    (tmp_path / ".bash_profile").write_bytes(b"read -r unused\nexport FHPROFILE=loaded\n")
+    cmd = "echo first\necho $FHPROFILE\n#" + "가" * 150000 + "\necho last"
+    assert inputs.run_shell(cmd, tmp_path) == (0, "first\nloaded\nlast\n")
+    rc, out = inputs.run_shell(":\nno_such_freehand_command", tmp_path)
+    assert rc == 127 and "line 2:" in out and ".sh" not in out
+
+
+def test_shell_policy_preserves_windows_roots_and_does_not_mutate(tmp_path):
+    keys = "APPDATA LOCALAPPDATA PROGRAMDATA PROGRAMFILES HOMEDRIVE HOMEPATH SYSTEMDRIVE".split()
+    core = shellenv.filter_env(dict(os.environ, UNRELATED_VALUE="test"), {"inherit": "core"})
+    assert "UNRELATED_VALUE" not in core
+    assert all(core.get(key) == os.environ.get(key) for key in keys)
+    before = core.copy()
+    assert shellenv.bash("true", tmp_path, subprocess.PIPE, core).wait(10) == 0
+    assert core == before
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
+    shellenv.kill_group(proc)
+    assert proc.wait(5) != 0
+
+
+def test_console_decodes_split_characters(tmp_path, monkeypatch):
+    from freehand import terminals
+    from repl_driver import wait_until
+    monkeypatch.delenv("FREEHAND_TERMINAL", raising=False)
+    term = terminals.Terminal(tmp_path, "check")
+    try:
+        term.write("echo ready-$((40+2))\n")
+        wait_until(lambda: "ready-42" in term.read()["output"])
+        term.write(f"""'{Path(sys.executable).as_posix()}' -c "print(chr(44032)*60000);print('end-'+str(6*7))"\n""")
+        wait_until(lambda: "end-42" in term.read()["output"], timeout=40)
+        text = term.read()["output"]
+        # ConPTY may repaint rows when scrolling, but must not lose or corrupt their contents.
+        assert "\ufffd" not in text and text.count("가") >= 60000
+    finally:
+        term.close()
+    wait_until(lambda: term.process.poll() is not None)
+
+
+def test_console_decodes_at_every_byte_boundary(monkeypatch):
+    from freehand import windows_terminal as win
+    from types import SimpleNamespace
+    message = "a가나다🍊" * 500
+    chunks = iter(bytes([b]) for b in message.encode())
+    monkeypatch.setattr(win, "os", SimpleNamespace(read=lambda *_: next(chunks, b""), close=lambda _: None))
+    output = []
+    win.Console.read(SimpleNamespace(reader=0), output.append)
+    assert "".join(output) == message
+
+
+def test_accepted_socket_waits_for_delayed_data(tmp_path):
+    from freehand.local_socket import LocalSocket
+    import threading
+    import tempfile
+    # Use the same short parent as the broker. sockaddr_un allows only 107 UTF-8 bytes.
+    directory = tempfile.TemporaryDirectory(prefix="fh-")
+    path = str(Path(directory.name) / "t.sock")
+    with LocalSocket() as listener, LocalSocket() as client:
+        listener.bind(path)
+        listener.listen(1)
+        listener.settimeout(2)
+        client.connect(path)
+        peer, _ = listener.accept()
+        with peer:
+            assert peer.gettimeout() is None
+            sender = threading.Timer(.12, client.sendall, args=(b"ok",))
+            sender.start()
+            try:
+                assert peer.recv(2) == b"ok"
+            finally:
+                sender.join()
+    directory.cleanup()
+
+
+def test_flock_repetition_conversion_and_contention(tmp_path):
+    from freehand.runtime import filelock as fl
+    path = tmp_path / "lock"
+    with path.open("a+") as a, path.open("a+") as b:
+        for mode in (fl.LOCK_SH, fl.LOCK_SH, fl.LOCK_EX, fl.LOCK_EX):
+            fl.flock(a, mode | fl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            fl.flock(b, fl.LOCK_SH | fl.LOCK_NB)
+        fl.flock(a, fl.LOCK_SH)
+        fl.flock(b, fl.LOCK_SH | fl.LOCK_NB)
+        fl.flock(a, fl.LOCK_UN)
+        fl.flock(a, fl.LOCK_UN)
+        with pytest.raises(BlockingIOError):
+            fl.flock(a, fl.LOCK_EX | fl.LOCK_NB)
+
+
+def test_failed_save_keeps_original_and_removes_staging(tmp_path, monkeypatch):
+    from freehand.runtime import filelock
+    dest = tmp_path / "record.json"
+    dest.write_text("old")
+    ticks = iter([0, 6])
+    from types import SimpleNamespace
+    monkeypatch.setattr(filelock, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    with dest.open("rb"), pytest.raises(PermissionError):
+        session._atomic_write_json(dest, ["new"])
+    assert dest.read_text() == "old" and list(tmp_path.iterdir()) == [dest]
+
+
+def test_tool_lookup_skips_current_directory(tmp_path, monkeypatch):
+    from freehand import snapshots, cli, tui, windows_tools
+    import shutil
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+    monkeypatch.setenv("PATH", f".;{tmp_path};relative;{os.environ['PATH']}")
+    system = Path(os.environ["SystemRoot"]) / "System32"
+    for name in ("git.exe", "bash.exe", "clip.exe", "node.exe", "notepad.exe"):
+        shutil.copyfile(system / "whoami.exe", tmp_path / name)
+        assert shellenv.which(name) != str(tmp_path / name)
+    assert Path(shellenv.git_executable()).is_absolute()
+    for git in (session.GIT, snapshots.GIT):
+        assert Path(git[0]).is_absolute() and Path(git[0]).parent != tmp_path
+    assert Path(shellenv.shell_path()).parent != tmp_path
+    run = subprocess.run
+    calls = []
+
+    def check(args, **kw):
+        exe = Path(args[0])
+        assert exe.is_absolute() and exe.parent != tmp_path
+        calls.append(exe)
+        return run(args, **kw)
+
+    monkeypatch.setattr(subprocess, "run", check)
+    for key in ("SSH_CONNECTION", "VISUAL", "EDITOR"):
+        monkeypatch.delenv(key, raising=False)
+    session.set_trust(tmp_path, True)
+    assert session.trust(tmp_path) and session.project_key(tmp_path) == str(tmp_path.resolve())
+    assert "git.exe" in inputs.FileIndex(tmp_path).list()
+    cli.cmd_doctor(None)
+    assert Snapshots(session.create(tmp_path, interactive=True), tmp_path).checkpoint("local tools")
+    copied = []
+    monkeypatch.setattr(windows_tools, "copy_unicode", copied.append)
+    for text in ("변경사항", "완료!", "✓"):
+        tui.copy_to_clipboard(text, None)
+    assert copied == ["변경사항", "완료!", "✓"]
+    assert Path(tui.editor_command("file.txt", "")[0]) == system / "notepad.exe"
+    assert Path(session.GIT[0]) in calls
+
+
+@pytest.mark.parametrize("raw", [r"\\host\share\image.png", r"/\host\share\image.png", r"\/host/share/image.png",
+                                 r"file:///\host\share\image.png", "/%5Chost%5Cshare%5Cimage.png",
+                                 "file://host/share/image.png", "//host/share/image.png",
+                                 r"\\?\UNC\host\share\image.png", r"\\.\C:\image.png"])
+def test_remote_paths_rejected_before_filesystem_access(tmp_path, monkeypatch, raw):
+    from types import SimpleNamespace
+    from freehand import control, server
+    controller = SimpleNamespace(agent=SimpleNamespace(cfg={}), cwd=tmp_path, dir=tmp_path)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("path reached the filesystem")
+
+    with monkeypatch.context() as mp:
+        for method in ("resolve", "stat", "is_file"):
+            mp.setattr(Path, method, forbidden)
+        with pytest.raises(server.ApiError):
+            server.linked_file(controller, raw)
+        with pytest.raises(server.ApiError):
+            control.Controller.image_file(controller, raw)
+        if not raw.startswith("file:") and "%" not in raw:
+            with pytest.raises(workbench.WorkbenchError):
+                workbench.inside(tmp_path, raw)
+            with pytest.raises(server.ApiError):
+                server.Hub.folder(controller, raw)
+
+
+def test_session_query_retries_a_sharing_violation(tmp_path, monkeypatch):
+    from test_server import Client
+    client = Client(tmp_path)
+    try:
+        session.set_trust(tmp_path, True)
+        sid = client.request("/api/sessions", {})[1]["id"]
+        original = Path.read_text
+        blocked = {"session.json", "meta.json", "messages.json"}
+
+        def busy_once(path, *args, **kwargs):
+            if path.name in blocked:
+                blocked.remove(path.name)
+                raise PermissionError(13, "Permission denied")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", busy_once)
+        status, response = client.request("/api/sessions/" + sid)
+        assert not blocked and status == 200 and response["state"]["id"] == sid
+    finally:
+        client.close()
+
+
+def test_failed_turn_save_returns_to_idle(tmp_path, monkeypatch):
+    from freehand.runtime import filelock
+    from test_server import Client, wait_until
+    client = Client(tmp_path)
+    srv = FakeResponses([[say("answer")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(tmp_path, True)
+        sid = client.request("/api/sessions", {})[1]["id"]
+        seen = []
+        client.events(sid, seen)
+        replace = filelock.replace
+
+        def refused(source, target):
+            if target.name == "transcript.json":
+                raise PermissionError("save failed")
+            return replace(source, target)
+
+        monkeypatch.setattr(filelock, "replace", refused)
+        assert client.request(f"/api/sessions/{sid}/message", {"text": "hello"})[0] == 200
+        wait_until(lambda: any(event["type"] == "idle" for event in seen))
+        assert seen[-2]["status"] == "error" and "save failed" in seen[-2]["summary"]
+        assert not seen[-1]["state"]["busy"]
+    finally:
+        srv.close()
+        client.close()
+
+
+def test_overridden_home_does_not_create_default(tmp_path, monkeypatch):
+    from freehand.runtime import auth
+    profile = tmp_path / "unused profile"
+    profile.mkdir()
+    monkeypatch.setenv("USERPROFILE", str(profile))
+    alternate = tmp_path / "alternate"
+    monkeypatch.setenv("FREEHAND_HOME", str(alternate))
+    assert auth.home() == alternate
+    assert session.create(tmp_path, interactive=True).is_relative_to(alternate)
+    assert not (profile / ".freehand").exists()
+
+
+def test_explicit_usr_bin_bash_gets_standard_tools(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    shell = Path(shellenv.shell_path())
+    real = shell.parent.parent / "usr/bin/bash.exe"
+    monkeypatch.setenv("FREEHAND_BASH", str(real if real.is_file() else shell))
+    command = "set -e; command -v ls grep head >/dev/null; echo works | head -1"
+    assert inputs.run_shell(command, tmp_path) == (0, "works\n")
+
+
+def test_oem_and_bash_output_for_commands_and_hooks(tmp_path):
+    from freehand import hooks
+    from freehand.runtime.agent import Agent
+    word = "한글"
+    line = word.encode("oem", "replace")
+    native = line.decode("oem", "replace")
+    assert shellenv.decode_output("안녕\n".encode() + line) == "안녕\n" + native
+    if native == word:
+        command = "echo 한글; cmd //c 'echo 한글'"
+        assert inputs.run_shell(command, tmp_path) == (0, "한글\n한글\n")
+        agent = Agent(tmp_path / "session")
+        agent.cfg["workdir"] = str(tmp_path)
+        agent.log_to_stderr = False
+        assert "한글\n한글\n" in agent.tool_bash({"command": command}, 1)
+    import io
+    assert hooks._hook_reason(io.BytesIO(line), io.BytesIO()) == native
+
+
+def test_hook_body_and_refusal_survive_login(tmp_path, monkeypatch):
+    from freehand import hooks
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".bash_profile").write_bytes(b"read -r unused\nexport NOTE=loaded\n")
+    hook = tmp_path / "check.sh"
+    hook.write_bytes(b'#!/bin/sh\ncat > payload.json\nprintf "%s" "$NOTE" >&2\nexit 1\n')
+    session.save_setting("hooks", {"pre_bash": ["~/check.sh"]})
+    text = "한글 \\ ' " * 3000
+    assert hooks.run_event("pre_bash", {"command": text}, cwd=tmp_path, blocking=True) == "loaded"
+    import json
+    assert json.loads((tmp_path / "payload.json").read_bytes()) == {"command": text, "event": "pre_bash"}
+    session.save_setting("hooks", {"pre_bash": ["exit 9"]})
+    assert hooks.run_event("pre_bash", {}, cwd=tmp_path, blocking=True) == "hook exited with status 9"
+
+
+def test_native_variable_spelling_and_override_policy(tmp_path):
+    from freehand.runtime import winprocess
+    env = shellenv.filter_env({"Path": "a", "ProgramData": "b", "other": "c"},
+                              {"inherit": "core", "set": {"PATH": "changed"}})
+    assert env == {"ProgramData": "b", "PATH": "changed"}
+    assert winprocess.spelling({"PROGRAMDATA": "b"}) == {"ProgramData": "b"}
+    assert inputs.run_shell('test -n "$ProgramData"', tmp_path)[0] == 0
+
+
+def test_busy_trash_never_copies_or_reports_deletion(tmp_path, isolated_home):
+    from test_server import Client
+    from freehand import server
+    client = Client(tmp_path)
+    try:
+        session.set_trust(tmp_path, True)
+        sid = client.request("/api/sessions", {})[1]["id"]
+        controller = client.hub.controller(sid)
+        seen = []
+        controller.emit = seen.append
+        original = controller.dir
+        with (original / "held.txt").open("wb"):
+            with pytest.raises(server.ApiError) as exc:
+                client.hub.remove(sid)
+            assert exc.value.status == 409
+            assert not seen and not controller.closed and client.hub.controller(sid) is controller
+            assert (original / "session.json").exists() and not (original / session.TRASHED_AT).exists()
+            assert not (isolated_home / "trash" / sid).exists()
+        client.hub.remove(sid)
+        assert seen == [{"type": "deleted"}] and not original.exists()
+    finally:
+        client.close()
+
+
+def test_daemon_start_survives_command_cancel(tmp_path):
+    from repl_driver import wait_until
+    script = tmp_path / "start.py"
+    script.write_bytes(b"""from freehand.mcp import start_daemon
+import sys
+start_daemon([sys.executable, '-c', "from pathlib import Path; import time; Path('ready').touch(); "
+              "time.sleep(1); Path('finished').touch()"])
+""")
+    command = f"'{Path(sys.executable).as_posix()}' start.py; sleep 15"
+    proc = shellenv.bash(command, tmp_path, subprocess.DEVNULL)
+    try:
+        wait_until(lambda: (tmp_path / "ready").exists(), timeout=10)
+    finally:
+        inputs.stop_shell(proc)
+    wait_until(lambda: (tmp_path / "finished").exists(), timeout=5)
+
+
+def test_daemon_retries_when_outer_job_denies_breakaway(monkeypatch):
+    from freehand import mcp
+    attempts = []
+
+    def spawn(argv, creationflags, **kwargs):
+        attempts.append(creationflags)
+        if len(attempts) == 1:
+            raise PermissionError(13, "Access denied", None, 5)
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    mcp.start_daemon(["server"])
+    assert attempts == [subprocess.CREATE_NO_WINDOW | subprocess.CREATE_BREAKAWAY_FROM_JOB,
+                        subprocess.CREATE_NO_WINDOW]
+
+
+def test_native_mcp_arguments_and_pairs():
+    command = r'python scripts\server.py "a b"'
+    pairs = r'VAULT=C:\Users\me\vault CONFIG="C:\some folder\file"'
+    assert workbench.parse_mcp(command, pairs) == (
+        ["python", r"scripts\server.py", "a b"], {"VAULT": r"C:\Users\me\vault", "CONFIG": r"C:\some folder\file"})
+
+
+def test_session_spelling_and_both_file_pickers(tmp_path, monkeypatch, capsys):
+    from freehand import cli, server
+    root = tmp_path / "CaseProject"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "match.py").touch()
+    d = session.create(root, interactive=True)
+    session._atomic_write_json(d / "messages.json", [{"time": time.time(), "text": "hello"}])
+    session.set_trust(root, True)
+    alias = Path(str(root).swapcase())
+    assert session.for_cwd(alias)[0]["id"] == d.name
+    assert session.trust(alias)
+    monkeypatch.chdir(alias)
+    cli.main(["sessions"])
+    assert d.name in capsys.readouterr().out
+    assert inputs.FileIndex(alias).matches(r"src\match") == ["src/match.py"]
+    assert server.Hub(alias).files(alias, r"src\match") == ["src/match.py"]
+
+
+def test_doctor_to_null_without_utf8_mode(tmp_path):
+    env = dict(os.environ)
+    env.pop("PYTHONIOENCODING", None)
+    env.pop("PYTHONUTF8", None)
+    result = subprocess.run([sys.executable, "-X", "utf8=0", "-m", "freehand", "doctor"], cwd=tmp_path,
+                            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30)
+    assert result.returncode in (0, 1) and b"Traceback" not in result.stderr
+
+
+def test_private_writes_in_an_existing_folder(tmp_path, isolated_home, capsys):
+    from freehand import cli, windows_tools
+    from freehand.runtime import auth
+    isolated_home.mkdir(exist_ok=True)
+    icacls = Path(os.environ["SystemRoot"]) / "System32/icacls.exe"
+    subprocess.run([str(icacls), str(isolated_home), "/grant", "*S-1-5-32-545:(OI)(CI)(RX)"],
+                   capture_output=True, check=True)
+    auth.Store().save({})
+    assert windows_tools.private_access(isolated_home) is False
+    assert windows_tools.private_access(isolated_home / "auth.json") is True
+    cli.main(["doctor"])
+    assert "shared ACL" in capsys.readouterr().out
+
+
+def test_context_editor_preserves_posix_arguments(monkeypatch):
+    from types import SimpleNamespace
+    from freehand import ui
+    settings = {}
+    monkeypatch.setattr(ui, "os", SimpleNamespace(name="posix", environ=settings))
+    path = Path("transcript.json")
+    assert ui.context_editor(path) == ["vi", str(path)]
+    settings["EDITOR"] = "vim -f"
+    assert ui.context_editor(path) == ["vim", "-f", str(path)]
+
+
+def test_unicode_clipboard_memory_and_fallback(monkeypatch):
+    import ctypes
+    from unittest.mock import MagicMock
+    from freehand import tui, windows_tools
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    user = MagicMock()
+    user.CreateWindowExW.return_value = 1
+    user.SetClipboardData.return_value = 1
+    dll = ctypes.WinDLL
+    kernel = dll("kernel32")
+    kernel.GlobalLock.restype = ctypes.c_void_p
+    monkeypatch.setattr(windows_tools.ctypes, "WinDLL", lambda name, **kw: user if name == "user32" else kernel)
+    for text in ("변경사항", "완료!", "✓"):
+        tui.copy_to_clipboard(text, None)
+        kind, memory = user.SetClipboardData.call_args.args
+        try:
+            ptr = kernel.GlobalLock(memory)
+            try:
+                assert kind == 13 and ctypes.wstring_at(ptr) == text
+            finally:
+                kernel.GlobalUnlock(memory)
+        finally:
+            kernel.GlobalFree(memory)
+    user.OpenClipboard.return_value = False
+    out = MagicMock()
+    tui.copy_to_clipboard("a", out)
+    out.write_raw.assert_called_once_with("\x1b]52;c;YQ==\x07")

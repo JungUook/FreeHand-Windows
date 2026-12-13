@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import time
 
 from rich.console import Console
@@ -75,11 +76,15 @@ def test_context_says_whether_it_was_edited(tmp_path, monkeypatch):
         session.save_setting("api_base", srv.url)
         drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
         drv.turn("hello")
-        monkeypatch.setenv("VISUAL", "true")                         # an editor left without a change
+        unchanged = subprocess.list2cmdline([sys.executable, "-c", "pass"]) if sys.platform == "win32" else "true"
+        monkeypatch.setenv("VISUAL", unchanged)
         drv.send("/context\r")
         wait_until(lambda: "The context is unchanged." in drv.out, what="the unchanged note")
         assert "Your edits are sent" not in drv.out
-        monkeypatch.setenv("VISUAL", """sh -c 'printf " " >> "$0"'""")   # an edit (still valid JSON)
+        command = """sh -c 'printf " " >> "$0"'"""
+        if sys.platform == "win32":
+            command = subprocess.list2cmdline([sys.executable, "-c", "import sys; open(sys.argv[1],'a').write(' ')"])
+        monkeypatch.setenv("VISUAL", command)
         drv.send("/context\r")
         wait_until(lambda: "Your edits are sent" in drv.out, what="the edited note")
         drv.quit()
@@ -115,6 +120,18 @@ def test_usage_tells_this_sessions_use_and_names_the_chatgpt_page_only_with_that
         srv.close()
 
 
+def clear_input(drv):
+    buffer = drv.app.prompt.buffer
+    if sys.platform == "win32":
+        # Send the two keys together so Win32PipeInput's VT parser sees both within the double-Esc window.
+        drv.send("\x1b\x1b")
+    else:
+        drv.send("\x1b")
+        time.sleep(0.3)
+        drv.send("\x1b")
+    wait_until(lambda: buffer.text == "", what="the input to clear")
+
+
 def test_esc_esc_clears_the_input_and_up_brings_it_back(tmp_path):
     srv = FakeResponses([])
     try:
@@ -123,16 +140,13 @@ def test_esc_esc_clears_the_input_and_up_brings_it_back(tmp_path):
         buffer = drv.app.prompt.buffer
         drv.send("half a thought")
         wait_until(lambda: buffer.text == "half a thought", what="the typing")
-        drv.send("\x1b")
-        time.sleep(0.3)
-        drv.send("\x1b")
-        wait_until(lambda: buffer.text == "", what="the input to clear")
+
+        clear_input(drv)
+        # prompt_toolkit reloads history asynchronously on the next screen refresh after reset().
+        wait_until(lambda: buffer.working_index > 0, what="the cleared input in history")
         drv.send("\x1b[A")                                          # ↑
         wait_until(lambda: buffer.text == "half a thought", what="the cleared text to come back")
-        drv.send("\x1b")                                            # Ctrl-D quits only an empty input
-        time.sleep(0.3)
-        drv.send("\x1b")
-        wait_until(lambda: buffer.text == "", what="the input to clear")
+        clear_input(drv)                                                      # Ctrl-D quits only an empty input
         drv.quit()
     finally:
         srv.close()
@@ -154,10 +168,7 @@ def test_messages_a_stop_left_unsent_go_back_into_the_input_before_what_is_typed
         drv.wait_idle()
         wait_until(lambda: buffer.text == "and then this\n\ntyped meanwhile", what="the message to come back")
         assert "back in the input" in drv.out
-        drv.send("\x1b")                                            # Ctrl-D quits only an empty input
-        time.sleep(0.3)
-        drv.send("\x1b")
-        wait_until(lambda: buffer.text == "", what="the input to clear")
+        clear_input(drv)                                                      # Ctrl-D quits only an empty input
         drv.quit()
     finally:
         srv.close()
@@ -220,7 +231,12 @@ def test_ctrl_g_writes_the_message_in_the_editor_and_shift_enter_is_a_new_line(t
     editor = tmp_path / "editor.sh"
     editor.write_text('#!/bin/sh\nprintf "first line\\nwritten in the editor\\n" > "$1"\n')
     editor.chmod(0o755)
-    monkeypatch.setenv("VISUAL", str(editor))
+    if sys.platform == "win32":
+        editor = tmp_path / "test editor.py"
+        editor.write_text(r'import sys; open(sys.argv[1], "w").write("first line\nwritten in the editor\n")')
+        monkeypatch.setenv("VISUAL", subprocess.list2cmdline([sys.executable, str(editor)]))
+    else:
+        monkeypatch.setenv("VISUAL", str(editor))
     srv = FakeResponses([])
     try:
         session.save_setting("api_base", srv.url)
@@ -255,7 +271,7 @@ def test_a_failing_command_is_said_and_a_typo_is_not_turned_into_another_command
         for broken in ("/export /no/such/dir/x.html", f"/export {tmp_path}", "/context"):
             drv.send(broken + "\r")
             wait_until(lambda: "failed," in drv.out.split(broken.split()[0])[-1], what=f"{broken} to fail")
-            assert drv.app.prompt.app.is_running                    # the session goes on
+            wait_until(lambda: drv.app.prompt.app.is_running, what="return to the prompt after a failure")
         drv.send("/qiut\r")
         wait_until(lambda: "No command /qiut" in drv.out, what="the typo")
         wait_until(lambda: drv.app.prompt.buffer.text == "/qiut", what="the typo back to correct")

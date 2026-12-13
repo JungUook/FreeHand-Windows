@@ -566,13 +566,13 @@ def copy_to_clipboard(text: str, output: Any) -> None:
     import subprocess
     if os.name == "nt" and not os.environ.get("SSH_CONNECTION"):
         try:
-            subprocess.run(["clip.exe"], input=text.encode("utf-16le"), timeout=2, check=True,
-                           creationflags=subprocess.CREATE_NO_WINDOW)
+            from freehand.windows_tools import copy_unicode
+            copy_unicode(text)
             return
         except (OSError, subprocess.SubprocessError):
             pass
     for cmd in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]):
-        if shutil.which(cmd[0]) and not os.environ.get("SSH_CONNECTION"):
+        if os.name != "nt" and shutil.which(cmd[0]) and not os.environ.get("SSH_CONNECTION"):
             try:
                 subprocess.run(cmd, input=text.encode(), timeout=2, check=True)
                 return
@@ -605,12 +605,18 @@ def editor_command(path: str, text: str) -> list[str]:
     raw = os.environ.get("VISUAL") or os.environ.get("EDITOR")
     if os.name == "nt":
         from freehand.windows_tools import split_command
-        argv = split_command(raw or "notepad.exe")
+        from freehand.runtime.shellenv import which
+        argv = split_command(raw) if raw else [os.path.join(os.environ["SystemRoot"], "System32", "notepad.exe")]
+        if not os.path.isabs(argv[0]):
+            program = which(argv[0])
+            if not program:
+                raise FileNotFoundError(argv[0])
+            argv[0] = program
     else:
         argv = shlex.split(raw or ("nano" if shutil.which("nano") else "vi")) or ["vi"]
     lines = text.split("\n")
     line, col = len(lines), len(lines[-1]) + 1
-    found = shutil.which(argv[0])
+    found = argv[0] if os.name == "nt" else shutil.which(argv[0])
     # by what it is: macOS's nano is pico under another name, and takes a line but no column
     name = os.path.basename(os.path.realpath(found) if found else argv[0]).split(".")[0]   # vim.basic is vim
     if name in ("vim", "nvim", "gvim", "mvim"):

@@ -764,7 +764,7 @@ class Controller:
 
     def messages(self) -> list[dict[str, Any]]:
         try:
-            return json.loads((self.dir / "messages.json").read_text(encoding="utf-8"))
+            return json.loads(fcntl.read_text(self.dir / "messages.json"))
         except (FileNotFoundError, ValueError):
             return []
 
@@ -1070,13 +1070,23 @@ class Controller:
         from freehand import workbench
         from freehand.runtime.agent import image_mime
         from freehand.server import ApiError
-        workdir = Path(self.agent.cfg.get("workdir") or self.cwd).expanduser().resolve()
-        raw = raw.removeprefix("file://")
-        if os.name == "nt":
-            from freehand.windows_tools import native_path
-            if raw.startswith(("//", "\\")):
+        if os.name != "nt":
+            raw = raw.removeprefix("file://")
+        else:
+            from urllib.parse import unquote, urlsplit
+            from freehand.windows_tools import native_path, remote
+            if raw.lower().startswith("file:"):
+                try:
+                    url = urlsplit(raw)
+                except ValueError:
+                    raise ApiError(404, "No such image here.") from None
+                if url.netloc not in ("", "localhost") or not url.path.startswith("/"):
+                    raise ApiError(404, "No such image here.")
+                raw = url.path
+            raw = native_path(unquote(raw))
+            if raw.startswith("\\") or remote(raw) or remote(self.agent.cfg.get("workdir") or self.cwd):
                 raise ApiError(404, "No such image here.")
-            raw = native_path(raw)
+        workdir = Path(self.agent.cfg.get("workdir") or self.cwd).expanduser().resolve()
         path = Path(raw).expanduser()
         path = (path if path.is_absolute() else workdir / path).resolve()
         roots = {workdir.resolve(), self.dir.resolve(), Path(tempfile.gettempdir()).resolve()}

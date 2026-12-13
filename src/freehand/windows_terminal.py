@@ -1,56 +1,140 @@
-"""User terminal over Windows ConPTY. The model always uses a separate non-interactive Bash process."""
+"""User terminal over ConPTY. Read its byte stream directly so a split UTF-8 character survives a pipe read."""
 from __future__ import annotations
 
+import codecs
+import ctypes as ct
+import msvcrt
 import os
-import shutil
 import subprocess
+import threading
+from contextlib import ExitStack
+from ctypes import wintypes as wt
 from pathlib import Path
 from typing import Callable
 
-from winpty import PTY, WinptyError
+from freehand.runtime import shellenv, winprocess
 
-from freehand.runtime import shellenv
+kernel = ct.WinDLL("kernel32", use_last_error=True)
+
+
+class Startup(ct.Structure):
+    # STARTUPINFOEXW contains an inline STARTUPINFOW followed by its attribute list.
+    _fields_ = [("size", wt.DWORD), ("reserved", wt.LPWSTR), ("desktop", wt.LPWSTR), ("title", wt.LPWSTR),
+                ("geometry", wt.DWORD * 7), ("flags", wt.DWORD),
+                ("show", wt.WORD), ("reserved_size", wt.WORD),
+                ("reserved_data", wt.LPVOID), ("stdin", wt.HANDLE), ("stdout", wt.HANDLE), ("stderr", wt.HANDLE),
+                ("attributes", wt.LPVOID)]
+
+
+class Process(ct.Structure):
+    _fields_ = [("process", wt.HANDLE), ("thread", wt.HANDLE), ("pid", wt.DWORD), ("tid", wt.DWORD)]
+
+
+def check(ok: int) -> None:
+    if not ok:
+        raise ct.WinError(ct.get_last_error())
+
+
+def spawn(exe: str, cwd: Path, env: dict[str, str], console: wt.HANDLE) -> wt.HANDLE:
+    size = ct.c_size_t()
+    kernel.InitializeProcThreadAttributeList(None, 1, 0, ct.byref(size))
+    attrs = ct.create_string_buffer(size.value)
+    check(kernel.InitializeProcThreadAttributeList(attrs, 1, 0, ct.byref(size)))
+    try:
+        check(kernel.UpdateProcThreadAttribute(attrs, 0, 0x20016, console, ct.sizeof(console), None, None))
+        startup = Startup(size=ct.sizeof(Startup), attributes=ct.addressof(attrs))
+        # Null standard handles let ConPTY supply them even if the desktop service has redirected its own.
+        startup.flags = subprocess.STARTF_USESTDHANDLES
+        info = Process()
+        args = [exe, "--login", "-i"] if Path(exe).stem.lower() == "bash" else [exe]
+        command = ct.create_unicode_buffer(subprocess.list2cmdline(args))
+        block = ct.create_unicode_buffer("".join(f"{k}={v}\0" for k, v in sorted(winprocess.spelling(env).items())))
+        # EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
+        check(kernel.CreateProcessW(exe, command, None, None, False, 0x80400, block, str(cwd),
+                                    ct.byref(startup), ct.byref(info)))
+        kernel.CloseHandle(wt.HANDLE(info.thread))
+        return wt.HANDLE(info.process)
+    finally:
+        kernel.DeleteProcThreadAttributeList(attrs)
 
 
 class Console:
     def __init__(self, cwd: Path):
-        shell = os.environ.get("FREEHAND_TERMINAL") or shellenv.shell_path() or "powershell.exe"
-        exe = shutil.which(shell)
+        shell = os.environ.get("FREEHAND_TERMINAL") or shellenv.shell_path() or str(
+            Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+        exe = shellenv.which(shell)
         if not exe:
             raise ValueError(f"Cannot find the terminal shell {shell}.")
-        self.pty = PTY(100, 30)
-        self.bash = Path(exe).stem.lower() == "bash"
         env = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor", CHERE_INVOKING="1",
                    LANG="C.UTF-8", PYTHONUTF8="1")
-        block = "".join(f"{k}={v}\0" for k, v in sorted(env.items())) + "\0"
-        self.pty.spawn(exe, cwd=str(cwd), env=block, cmdline=" --login -i" if self.bash else "")
+        self.lock = threading.Lock()
+        self.exit: int | None = None
+        self.console = wt.HANDLE()
+        with ExitStack() as rollback, ExitStack() as child:
+            incoming, self.writer = os.pipe()
+            child.callback(os.close, incoming)
+            rollback.callback(os.close, self.writer)
+            self.reader, outgoing = os.pipe()
+            child.callback(os.close, outgoing)
+            rollback.callback(os.close, self.reader)
+            hr = kernel.CreatePseudoConsole(100 | (30 << 16), wt.HANDLE(msvcrt.get_osfhandle(incoming)),
+                                            wt.HANDLE(msvcrt.get_osfhandle(outgoing)), 0, ct.byref(self.console))
+            if hr:
+                raise ct.WinError(hr)
+            rollback.callback(kernel.ClosePseudoConsole, self.console)
+            self.process = spawn(exe, cwd, env, self.console)
+            rollback.pop_all()
+        threading.Thread(target=self._wait, daemon=True, name="freehand-console-exit").start()
+
+    def _wait(self) -> None:
+        kernel.WaitForSingleObject(self.process, -1)
+        status = wt.DWORD()
+        kernel.GetExitCodeProcess(self.process, ct.byref(status))
+        with self.lock:
+            self.exit = status.value
+            kernel.CloseHandle(self.process)
+        self.close()
 
     def poll(self) -> int | None:
-        return None if self.pty.isalive() else self.pty.get_exitstatus() or 0
+        return self.exit
 
     def read(self, append: Callable[[str], None]) -> None:
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
         try:
-            while not self.pty.iseof():
-                data = self.pty.read(blocking=True)
-                if data:
-                    append(data)
-                elif self.poll() is not None:
-                    break
-        except (OSError, EOFError, RuntimeError, WinptyError):
+            while raw := os.read(self.reader, 16384):
+                append(decoder.decode(raw))
+        except OSError:
             pass
+        finally:
+            os.close(self.reader)
+            if tail := decoder.decode(b"", final=True):
+                append(tail)
 
     def write(self, text: str) -> None:
+        data = text.replace("\r\n", "\r").replace("\n", "\r").encode()
         try:
-            self.pty.write(text.replace("\r\n", "\r").replace("\n", "\r"))
-        except (OSError, EOFError, RuntimeError, WinptyError):
+            with self.lock:
+                if self.writer is None:
+                    raise ValueError("This terminal has closed.")
+                writer = os.dup(self.writer)
+            try:
+                while data:
+                    data = data[os.write(writer, data):]
+            finally:
+                os.close(writer)
+        except OSError:
             raise ValueError("This terminal has closed.") from None
 
     def resize(self, rows: int, cols: int) -> None:
-        if self.poll() is None:
-            self.pty.set_size(cols, rows)
+        with self.lock:
+            if self.writer is not None:
+                kernel.ResizePseudoConsole(self.console, cols | (rows << 16))
 
     def close(self) -> None:
-        if self.poll() is None:
-            taskkill = Path(os.environ["SystemRoot"]) / "System32/taskkill.exe"
-            subprocess.run([taskkill, "/PID", str(self.pty.pid), "/T", "/F"], capture_output=True,
-                           timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
+        with self.lock:
+            if self.writer is None:
+                return
+            os.close(self.writer)
+            self.writer = None
+        # Closing the console ends its attached processes. The reader continues draining until EOF.
+        kernel.ClosePseudoConsole(self.console)

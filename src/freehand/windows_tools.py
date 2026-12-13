@@ -4,11 +4,73 @@ from __future__ import annotations
 import ctypes
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 from ctypes import wintypes
+
+from freehand.runtime.shellenv import which
+
+
+def copy_unicode(text: str) -> None:
+    """Transfer one CF_UNICODETEXT allocation. The clipboard owns it only after SetClipboardData succeeds."""
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GlobalAlloc.restype = kernel.GlobalLock.restype = wintypes.HANDLE
+    user.CreateWindowExW.restype = user.SetClipboardData.restype = wintypes.HANDLE
+    data = text.encode("utf-16le") + b"\0\0"
+    memory = wintypes.HANDLE(kernel.GlobalAlloc(2, ctypes.c_size_t(len(data))))  # GMEM_MOVEABLE
+    if not memory:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        ptr = kernel.GlobalLock(memory)
+        if not ptr:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            ctypes.memmove(ptr, data, len(data))
+        finally:
+            kernel.GlobalUnlock(memory)
+        # A message-only owner also works when a ConPTY has no visible console window.
+        hwnd = wintypes.HWND(user.CreateWindowExW(0, "STATIC", "", 0, 0, 0, 0, 0, wintypes.HWND(-3),
+                                                  None, None, None))
+        if not hwnd:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if not user.OpenClipboard(hwnd):
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                if not user.EmptyClipboard() or not user.SetClipboardData(13, memory):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                memory = None
+            finally:
+                user.CloseClipboard()
+        finally:
+            user.DestroyWindow(hwnd)
+    finally:
+        if memory:
+            kernel.GlobalFree(memory)
+
+
+def private_access(path: Path) -> bool | None:
+    """Check access rules without reading the file or changing a user-selected directory."""
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    script = """$ErrorActionPreference = 'Stop'
+$allowed = @('S-1-3-4','S-1-5-18','S-1-5-32-544',[Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+$acl = (Get-Item -Force -LiteralPath $env:FH_ACL_PATH).GetAccessControl()
+$rules = $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+foreach ($rule in $rules) {
+  if ($rule.AccessControlType -eq 'Allow' -and $allowed -notcontains $rule.IdentityReference.Value) {exit 3}
+}
+if ($rules.Count -eq 0) {exit 4}
+exit 0"""
+    try:
+        proc = subprocess.run([str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              cwd=powershell.parent, env=dict(os.environ, FH_ACL_PATH=str(path)), timeout=10,
+                              creationflags=subprocess.CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {0: True, 3: False}.get(proc.returncode)
 
 
 def split_command(line: str) -> list[str]:
@@ -23,6 +85,12 @@ def split_command(line: str) -> list[str]:
         return argv[:argc.value]
     finally:
         ctypes.windll.kernel32.LocalFree(argv)
+
+
+def remote(raw: str | Path) -> bool:
+    # Both slash types are separators in Win32 paths, including UNC and device namespaces.
+    value = str(raw).replace("/", "\\")
+    return value.startswith("\\\\") or Path(value).drive.startswith("\\\\")
 
 
 def native_path(raw: str) -> str:
@@ -43,10 +111,10 @@ def open_editor(args: list[str]) -> None:
                     "windsurf": ("Windsurf", "Windsurf.exe"), "zed": ("Zed", "Zed.exe")}[name]
     roots = [Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Programs" / product,
              Path(os.environ.get("ProgramFiles", "C:/Program Files")) / product]
-    shim = shutil.which(name + ".cmd")
+    shim = which(name + ".cmd")
     if shim:
         roots.insert(0, Path(shim).parent.parent)
-    program = next((str(root / exe) for root in roots if (root / exe).is_file()), None) or shutil.which(exe)
+    program = next((str(root / exe) for root in roots if (root / exe).is_file()), None) or which(exe)
     if not program:
         raise FileNotFoundError(exe)
     subprocess.Popen([program, *args[1:]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -57,11 +125,16 @@ def server_command(argv: list[str]) -> list[str]:
     # npm's entry points on Windows are shell scripts. Use Node to keep all MCP arguments literal.
     command = Path(argv[0])
     if command.stem.lower() in ("npm", "npx") and command.suffix.lower() in ("", ".cmd"):
-        shim = shutil.which(argv[0])
+        shim = which(argv[0])
         if shim:
             root = Path(shim).parent
             script = root / "node_modules" / "npm" / "bin" / (command.stem.lower() + "-cli.js")
             node = root / "node.exe"
             if script.is_file():
-                return [str(node) if node.is_file() else "node.exe", str(script), *argv[1:]]
+                return [str(node) if node.is_file() else which("node.exe") or str(node), str(script), *argv[1:]]
+    if command.name == argv[0]:
+        program = which(argv[0])
+        if not program:
+            raise FileNotFoundError(argv[0])
+        return [program, *argv[1:]]
     return argv

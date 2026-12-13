@@ -44,7 +44,10 @@ if os.name == "nt":
             fd = ws.accept(ctypes.c_size_t(self.fileno()), None, None)
             if fd == ctypes.c_size_t(-1).value:
                 raise ctypes.WinError(ws.WSAGetLastError())
-            return socket.socket(AF_UNIX, socket.SOCK_STREAM, fileno=fd), None
+            peer = socket.socket(AF_UNIX, socket.SOCK_STREAM, fileno=fd)
+            # Winsock inherits FIONBIO from a listener with a timeout. Synchronize CPython's view of the handle.
+            peer.settimeout(socket.getdefaulttimeout())
+            return peer, None
 else:
     def LocalSocket() -> socket.socket:
         return socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

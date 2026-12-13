@@ -42,7 +42,7 @@ from rich.text import Text
 
 from freehand import (__version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
                       usercommands)
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, providers, shellenv
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.terminal_theme import TerminalTheme
@@ -401,6 +401,13 @@ LIST = {"ls", "tree", "du", "exa", "eza"}
 WRITES = re.compile(r"(?<![0-9&])>>?\s*(?!/dev/null\b|&)\S|\btee\b|\bsed\s+(?:-\w+\s+)*-i|\s-(?:delete|exec)\b")
 
 
+def context_editor(path: Path) -> list[str]:
+    if os.name == "nt":
+        return tui.editor_command(str(path), "")
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+    return shlex.split(editor) + [str(path)]
+
+
 def command_kind(command: str) -> str:
     """search, read, list or run, from the first command that is not a cd or an export. What writes a file is run."""
     if WRITES.search(command):
@@ -675,7 +682,7 @@ class Renderer:
         if self._tail[0] != key:
             with open(path, "rb") as f:
                 f.seek(max(st.st_size - 16384, 0))
-                text = f.read().decode("utf-8", "replace")
+                text = shellenv.decode_output(f.read())
             if st.st_size <= 16384 and self.tool:                  # the file starts with the "$ command" line
                 prefix = f"$ {self.tool[1].get('command', '')}\n"
                 text = text[len(prefix):] if text.startswith(prefix) else text
@@ -1664,7 +1671,8 @@ class Interactive:
         self.prompt = self.make_prompt()
         self.pt_input, self.pt_output = self.prompt.app.input, self.prompt.app.output
         self.terminal_theme = TerminalTheme(self.pt_input, self.pt_output, self.terminal_appearance)
-        threading.Thread(target=self.follow_output, name="freehand-follow", daemon=True).start()
+        stopped = threading.Event()
+        threading.Thread(target=self.follow_output, args=(stopped,), name="freehand-follow", daemon=True).start()
         try:
             # Replies can arrive between prompts too; cooked mode would echo them into the conversation.
             with self.pt_input.raw_mode():
@@ -1674,6 +1682,7 @@ class Interactive:
                 finally:
                     self.terminal_theme.close()
         finally:
+            stopped.set()
             if self.log is not None:
                 # prompt_toolkit turns line wrapping off while it draws and back on only in a "done" frame, which
                 # hold_screen skips; left off, every long line in the shell afterwards is cut at the edge.
@@ -1693,10 +1702,9 @@ class Interactive:
         return " · ".join(["Session saved", *used, *([cost] if cost else []),
                            f"freehand -c resumes it here (or --resume {self.dir.name})"])
 
-    def follow_output(self) -> None:
+    def follow_output(self, stopped: threading.Event) -> None:
         """With ctrl+o open, the running command's whole output grows in the log as it comes."""
-        while True:
-            time.sleep(0.5)
+        while not stopped.wait(0.5):
             r = self.renderer
             g = r.group
             if r.expanded and g is not None and g.block is not None and g.printed and r.tool_file \
@@ -2530,10 +2538,9 @@ class Interactive:
         elif cmd == "/status":
             self.status()
         elif cmd == "/context":
-            from freehand.tui import editor_command
             path = self.dir / "transcript.json"
             before = path.read_bytes() if path.exists() else b""
-            subprocess.call(editor_command(str(path), ""))
+            subprocess.call(context_editor(path))
             if self.log is not None:              # the editor may have left the alternate screen
                 sys.stdout.write("\x1b[?1049h")
                 sys.stdout.flush()

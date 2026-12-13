@@ -24,7 +24,6 @@ import os
 import queue
 import re
 import secrets
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -121,14 +120,16 @@ def linked_file(c: Controller, raw: str) -> Path:
     raw = urllib.parse.unquote(raw)
     if raw.startswith(("//", "\\")) or any(ord(ch) < 32 for ch in raw):
         raise ApiError(400, "That is not a local file path.")
+    if os.name == "nt":
+        from freehand.windows_tools import native_path, remote
+        raw = native_path(raw)
+        if remote(raw) or remote(c.agent.cfg.get("workdir") or c.cwd):
+            raise ApiError(400, "Only local files can be previewed.")
     workdir = Path(c.agent.cfg.get("workdir") or c.cwd).expanduser().resolve()
     roots = {workdir, c.dir.resolve(), Path(tempfile.gettempdir()).resolve()}
     if os.name != "nt":
         roots.add(Path("/tmp").resolve())
     try:
-        if os.name == "nt":
-            from freehand.windows_tools import native_path
-            raw = native_path(raw)
         path = Path(raw).expanduser()
         path = (path if path.is_absolute() else workdir / path).resolve()
         if (not any(path == r or r in path.parents for r in roots)
@@ -220,17 +221,17 @@ def linked_file_action(path: Path, action: str, *, browser_url: str = "", editor
     elif sys.platform == "darwin":
         args = ["/usr/bin/open", *({"reveal": ["-R"], "preview": ["-a", "Preview"]}.get(action, [])), target]
     elif sys.platform == "win32":
-        args = ["explorer.exe", "/select,", str(path)]
+        args = [str(Path(os.environ["SystemRoot"]) / "explorer.exe"), "/select,", str(path)]
     else:
         args = ["xdg-open", str(path.parent) if action == "reveal" else target]
     try:
         if sys.platform == "win32" and action in ("open", "browser"):
             os.startfile(target)
             return
-        if os.name == "nt" and action == "reveal":
+        if sys.platform == "win32" and action == "reveal":
             subprocess.Popen(args, creationflags=subprocess.CREATE_NO_WINDOW)
             return
-        if os.name == "nt" and action == "editor":
+        if sys.platform == "win32" and action == "editor":
             from freehand.windows_tools import open_editor
             open_editor(args)
             return
@@ -302,6 +303,10 @@ class Hub:
 
     def folder(self, raw: Any) -> Path:
         path = Path(str(raw)).expanduser() if raw else self.cwd
+        if os.name == "nt":
+            from freehand.windows_tools import remote
+            if remote(path):
+                raise ApiError(400, "Choose a local folder.")
         if not path.exists():
             raise ApiError(400, f"{path} does not exist.")
         if not path.is_dir():
@@ -679,6 +684,10 @@ class Hub:
         owned = [t for t in list(self.workbench.terminals.values()) if t.owner == sid]
         if any(t.process.poll() is None for t in owned):
             raise ApiError(409, "Close this conversation's integrated terminals before deleting it.")
+        try:
+            session.trash(c.dir)
+        except (OSError, RuntimeError) as exc:
+            raise ApiError(409, f"Session not deleted: {exc}") from None
         for terminal in owned:
             self.workbench.terminals.pop(terminal.id, None)
         c.emit({"type": "deleted"})                     # a page open on it elsewhere moves on, and says why
@@ -686,14 +695,6 @@ class Hub:
         c.suggestions.cancel()
         with self.lock:
             self.controllers.pop(sid, None)
-        trash = auth.home() / "trash"
-        trash.mkdir(parents=True, exist_ok=True)
-        target = trash / sid
-        if target.exists():
-            target = trash / f"{sid}-{int(time.time())}"
-        # Write the timestamp before the session becomes visible to gc.
-        (c.dir / session.TRASHED_AT).touch()
-        shutil.move(str(c.dir), str(target))
 
     def files(self, cwd: Path, q: str) -> list[str]:
         """Paths in *cwd* that match what was typed after an @, best first: git's own list where there is one."""
@@ -711,7 +712,7 @@ class Hub:
                 names += [(Path(root) / f).relative_to(cwd).as_posix() for f in found]
                 if len(names) > FILES_MAX:
                     break
-        q = q.lower()
+        q = q.lower().replace(os.sep, "/")
         hits = [n for n in names[:FILES_MAX] if q in n.lower()]
         hits.sort(key=lambda n: (q not in os.path.basename(n).lower(), not os.path.basename(n).lower().startswith(q),
                                  len(n)))

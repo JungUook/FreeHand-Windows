@@ -8,6 +8,7 @@ import signal
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from prompt_toolkit.key_binding import KeyPress
@@ -103,20 +104,34 @@ def test_an_interrupt_closes_open_tool_calls_and_tells_the_model(tmp_path):
     assert any("interrupted your previous turn" in t for t in developer_texts(sent))
 
 
+def process_alive(pid):
+    if os.name == "nt":
+        from freehand.runtime import shellenv
+        ps = str(Path(shellenv.shell_path()).parent.parent / "usr/bin/ps.exe")
+    else:
+        ps = "ps"
+    return subprocess.run([ps, "-p", str(pid)], capture_output=True).returncode == 0
+
+
 def test_ctrl_c_during_a_command_kills_its_process_group(tmp_path):
     srv = FakeResponses([[call("bash", 1, command="echo $$ > pid; sleep 30")]])
     try:
         h = make_session(tmp_path, srv.url)
         agent = load_runtime(h).Agent(h)
         agent.start()
-        threading.Timer(1.5, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+        if os.name == "nt":
+            # os.kill with SIGINT terminates the process on Windows. Interrupt Python's main thread.
+            import _thread
+            threading.Timer(1.5, _thread.interrupt_main).start()
+        else:
+            threading.Timer(1.5, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
         with pytest.raises(KeyboardInterrupt):
             agent.submit("sleep")
     finally:
         srv.close()
     pid = int((tmp_path / "work" / "pid").read_text())
     time.sleep(0.2)
-    alive = subprocess.run(["ps", "-p", str(pid)], capture_output=True).returncode == 0
+    alive = process_alive(pid)
     assert not alive
 
 
@@ -329,7 +344,7 @@ def test_esc_stops_a_running_command_and_the_session_goes_on(tmp_path):
         assert time.time() - t0 < 5
         assert "Interrupted" in drv.out
         pid = int((tmp_path / "pid").read_text())
-        wait_until(lambda: subprocess.run(["ps", "-p", str(pid)], capture_output=True).returncode != 0,
+        wait_until(lambda: not process_alive(pid),
                    what="the command's process to exit")
         drv.turn("ok, what happened?")
         drv.quit()
@@ -420,11 +435,15 @@ def test_esc_esc_rewinds_the_conversation_and_the_files_to_before_a_message(tmp_
         drv.turn("first message")
         drv.turn("second message")
         assert (work / "made.txt").exists()
-        for _ in range(2):                              # a lone Esc from a pipe waits for more input: press it
-            app = drv.app.prompt.app
-            app.loop.call_soon_threadsafe(lambda: (app.key_processor.feed(KeyPress(Keys.Escape)),
-                                                   app.key_processor.process_keys()))
-            time.sleep(0.3)
+        if os.name == "nt":
+            # Win32PipeInput has a VT parser. Send the real keys in its application's input context.
+            drv.send("\x1b\x1b")
+        else:
+            for _ in range(2):                              # a lone Esc from a pipe waits for more input: press it
+                app = drv.app.prompt.app
+                app.loop.call_soon_threadsafe(lambda: (app.key_processor.feed(KeyPress(Keys.Escape)),
+                                                       app.key_processor.process_keys()))
+                time.sleep(0.3)
         wait_until(lambda: not drv.app.prompt.app.is_running, what="the rewind list")
         time.sleep(0.5)
         drv.send("\r")                                  # the newest message is selected

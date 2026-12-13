@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import threading
 import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from freehand.runtime import auth
+from freehand.runtime import auth, shellenv
 from freehand.workbench import WorkbenchError, git, git_root, require, run
 
 _PRS: dict[tuple[str, str], tuple[float, dict[str, Any] | None]] = {}
@@ -45,7 +44,7 @@ def default_branch(root: Path, remote: str) -> str:
 def pull_request(root: Path, branch: str) -> dict[str, Any] | None:
     """The open or last pull request of *branch*, through the GitHub CLI when it is installed and signed in. A
     minute's cache: the header asks after every turn, and `gh` asks the network."""
-    if not branch or not shutil.which("gh"):
+    if not branch or not shellenv.which("gh"):
         return None
     key = (str(root), branch)
     with _PRS_LOCK:
@@ -100,7 +99,7 @@ def summary(cwd: Path, pr: bool = True) -> dict[str, Any]:
            "changed": [line[3:].split(" -> ")[-1].strip('"') for line in files[:20]],
            "ahead": ahead, "behind": behind, "remote": remote, "default": base,
            "web": web_url(_try(root, "remote", "get-url", remote)) if remote else None,
-           "worktree": main != root, "main": str(main), "gh": bool(shutil.which("gh")),
+           "worktree": main != root, "main": str(main), "gh": bool(shellenv.which("gh")),
            "branches": _try(root, "for-each-ref", "--sort=-committerdate",
                             "--format=%(refname:short)", "refs/heads").splitlines(),
            "pr": pull_request(root, branch) if pr and remote and branch and branch != base else None}

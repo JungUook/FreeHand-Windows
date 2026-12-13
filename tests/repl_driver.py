@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import threading
 import time
+import weakref
 
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
@@ -23,6 +24,8 @@ def wait_until(cond, timeout=20.0, what="condition"):
 
 
 class Driver:
+    live = weakref.WeakSet()
+
     def __init__(self, session_dir, cwd, width=120):
         self._pipe = create_pipe_input()
         self.inp = self._pipe.__enter__()
@@ -35,6 +38,7 @@ class Driver:
         wait_until(lambda: self.app.prompt is not None and self.app.prompt.app.is_running, what="the prompt")
 
     def _run(self):
+        Driver.live.add(self)
         from prompt_toolkit.application import create_app_session
         with create_app_session(input=self.inp, output=DummyOutput()):
             self.rc = self.app.run()

@@ -17,7 +17,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from freehand import __version__, limits, session, workbench_state
-from freehand.runtime import auth
+from freehand.runtime import auth, shellenv
 from freehand.terminals import Terminal
 
 
@@ -41,9 +41,17 @@ def read_json(path: Path) -> dict:
         return {}
 
 
+def local(path: Path) -> Path:
+    if os.name == "nt":
+        from freehand.windows_tools import remote
+        require(not remote(path), "Choose a local path.", 403)
+    return path
+
+
 def inside(root: Path, raw: str = ".", exists: bool = True) -> Path:
     require(isinstance(raw, str) and not any(ord(c) < 32 for c in raw), "Invalid path.")
-    root = root.resolve()
+    local(Path(raw))
+    root = local(root).resolve()
     path = (root / raw).resolve()
     require(path == root or root in path.parents, "That path is outside this working folder.", 403)
     require(not exists or path.exists(), "That path no longer exists.", 404)
@@ -75,6 +83,11 @@ def all_records(trash: bool = False) -> list[dict]:
 
 
 def run(cwd: Path, args: list[str], timeout: int = 20) -> str:
+    if os.name == "nt" and not Path(args[0]).is_absolute():
+        command = shellenv.which(args[0])
+        if not command:
+            raise WorkbenchError(f"Could not find {args[0]} on PATH.", 409)
+        args = [command, *args[1:]]
     try:
         result = subprocess.run(args, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
                                 encoding="utf-8", errors="replace", timeout=timeout,
@@ -174,11 +187,16 @@ def endpoint(value: Any) -> str:
 
 
 def parse_mcp(command: str, pairs: str) -> tuple[list[str], dict[str, str]]:
+    def split(value: str) -> list[str]:
+        if os.name != "nt":
+            return shlex.split(value)
+        lexer = shlex.shlex(value, posix=True)
+        lexer.whitespace_split = True
+        lexer.commenters = lexer.escape = ""
+        return list(lexer)
+
     try:
-        # Keep existing shell quoting, but protect the separators in native drive paths from shlex.
-        if os.name == "nt" and re.search(r"[A-Za-z]:\\", command):
-            command = re.sub(r'\\(?!["\'])', r"\\\\", command)
-        argv, entries = shlex.split(command), shlex.split(pairs)
+        argv, entries = split(command), split(pairs)
     except ValueError as exc:
         raise WorkbenchError(f"Check the quotes: {exc}") from None
     require(all("=" in item and item.split("=", 1)[0] for item in entries), "Use NAME=VALUE for each entry.")
@@ -301,7 +319,7 @@ class Workbench:
         sid = data.get("session")
         require(isinstance(sid, str) and sid, "Open or create a conversation first.", 409)
         c = self.hub.controller(sid)
-        cwd = Path(c.agent.cfg.get("workdir") or c.cwd).resolve()
+        cwd = local(Path(c.agent.cfg.get("workdir") or c.cwd)).resolve()
         require(cwd.is_dir(),
           "The working folder is missing. Restore it or start a conversation in another folder.", 409)
         return c, cwd
@@ -313,7 +331,7 @@ class Workbench:
             return c, cwd, session.project_path(session.info(c.dir))
         raw = data.get("folder")
         require(isinstance(raw, str) and raw, "Choose a project first.", 409)
-        folder = Path(raw).expanduser().resolve()
+        folder = local(Path(raw).expanduser()).resolve()
         listed = {str(Path(p["path"]).resolve()) for p in self.hub.projects(self.hub.cwd, limit=10**6)}
         require(str(folder) in listed and folder.is_dir(), "That folder is not a project of the sidebar.", 404)
         return None, folder, str(folder)
@@ -339,7 +357,7 @@ class Workbench:
         if action == "health":
             return {"version": __version__, "pid": os.getpid(), "started": self.started,
                     "busy": self.hub.busy(), "build": self.hub.build, "home": str(auth.home()),
-                    "git": bool(shutil.which("git")), "disk_free": shutil.disk_usage(auth.home()).free,
+                    "git": bool(shellenv.which("git")), "disk_free": shutil.disk_usage(auth.home()).free,
                     "ui_bytes": workbench_state.size(), "terminals": len(self.terminals),
                     "config_ok": self.config_problem() is None, "config_error": self.config_problem()}
         if action == "trash":
@@ -648,7 +666,7 @@ class Workbench:
             raw = data.get("destination")
             require(isinstance(raw, str) and Path(raw).expanduser().is_absolute(),
                     "Choose an absolute destination path.")
-            target = Path(raw).expanduser().resolve()
+            target = local(Path(raw).expanduser()).resolve()
             require(not target.exists(),
               "The destination already exists. Choose a new name; nothing was overwritten.", 409)
             require(target.parent.is_dir(), "The destination's parent folder does not exist.")
@@ -764,7 +782,7 @@ class Workbench:
             elif operation == "worktree-remove":
                 raw = data.get("path")
                 require(isinstance(raw, str), "Select a worktree.")
-                target = Path(raw).resolve()
+                target = local(Path(raw)).resolve()
                 worktrees = git_status(root)["worktrees"]
                 require(any(Path(w["worktree"]).resolve() == target for w in worktrees), "Unknown worktree.")
                 require(target != root, "Cannot remove the current worktree.")

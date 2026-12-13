@@ -194,6 +194,9 @@ def test_the_side_panel_has_its_tabs_in_its_header_and_never_opens_on_an_empty_p
 
 
 def test_the_project_menu_offers_every_project_and_ticks_the_one_in_use(page):
+    # Finish the initial picker refresh and font layout before measuring coordinates for a real mouse click.
+    page.wait_for("!view.modelsLoading")
+    page.eval("document.fonts.ready.then(() => true)")
     page.eval("view.overview.ready = true; view.overview.projects = Array.from({length: 15}, (_, i) => "
               "({path: '/work/p' + i, name: 'p' + i, sessions: [], count: 0})); view.cwd = '/work/p3'; "
               "log.replaceChildren(welcome())")

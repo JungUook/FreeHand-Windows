@@ -225,8 +225,8 @@ def test_files_resolve_against_current_workdir_and_survive_reload(client, tmp_pa
 def test_invalid_missing_outside_and_symlink_paths_are_refused(client, launches):
     sid = client.request("/api/sessions", {})[1]["id"]
     cwd = client.hub.cwd
-    (cwd / "escape.pdf").symlink_to("/etc/hosts")
-    invalid = ["missing.pdf", "escape.pdf", "/etc/hosts", "../../../../../../etc/hosts", "file://remote/etc/hosts",
+    from platform_files import outside
+    invalid = ["missing.pdf", outside(cwd), "/etc/hosts", "../../../../../../etc/hosts", "file://remote/etc/hosts",
                "//remote/etc/hosts", "https://example.com/a.pdf", "\x00a.pdf", "a%00.pdf", "file://[bad/a.pdf", ""]
     for path in invalid:
         query = quote(path, safe="")
@@ -260,7 +260,9 @@ def test_native_actions_are_authenticated_post_only_and_use_argv(client, launche
 def test_programs_cannot_be_opened_and_html_downloads_cannot_execute(client, launches, monkeypatch):
     sid = client.request("/api/sessions", {})[1]["id"]
     at = f"/api/sessions/{sid}"
-    for name in ("run.sh", "run.command", "evil.app", "evil.desktop", "evil.html", "macro.docm", "exec.pdf"):
+    # Windows uses extensions, and chmod cannot turn a PDF into a program.
+    executables = ("exec.pdf.exe", "exec.bat", "exec.lnk") if server.os.name == "nt" else ("exec.pdf",)
+    for name in ("run.sh", "run.command", "evil.app", "evil.desktop", "evil.html", "macro.docm", *executables):
         path = client.hub.cwd / name
         path.write_text("<script>alert(1)</script>")
         if name == "exec.pdf":

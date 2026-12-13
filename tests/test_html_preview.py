@@ -65,6 +65,22 @@ def test_assets_are_relative_bounded_and_do_not_serve_other_files(client, docume
     sid, folder, data = document
     base = data['preview_url'].rsplit('/', 1)[0] + '/'
     (folder / 'assets').mkdir()
+    if server.os.name == "nt":
+        import ctypes
+        from pathlib import Path
+        config = folder / ".internal.json"
+        config.write_bytes(b"{}")
+        buf = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetShortPathNameW(str(config), buf, len(buf))
+        if 0 < length < len(buf):
+            assert fetch(base + quote(Path(buf.value).name))[0] == 404
+    # A name can resolve to a hidden component even when the requested alias has none.
+    hidden = folder / ".internal"
+    hidden.mkdir()
+    (hidden / "page.json").write_bytes(b"{}")
+    from platform_files import link
+    link(folder / "alias", hidden)
+    assert fetch(base + "alias/page.json")[0] == 404
     for name in ('style.css', 'main.js', 'module.mjs', 'data.json', 'picture.png', 'font.woff2', 'other.htm'):
         path = folder / 'assets' / name
         path.write_bytes(b'local resource')
@@ -72,13 +88,14 @@ def test_assets_are_relative_bounded_and_do_not_serve_other_files(client, docume
         assert status == 200 and body == b'local resource'
     for name in ('private.txt', '.env', 'auth.json', 'outside.css'):
         (client.hub.cwd / name).write_text('must not be served')
-    (folder / 'secret.css').symlink_to(client.hub.cwd / 'outside.css')
-    (folder / 'assets' / 'nested').symlink_to(client.hub.cwd, target_is_directory=True)
+    from platform_files import link
+    alias = link(folder / 'secret.css', client.hub.cwd / 'outside.css').relative_to(folder).as_posix()
+    link(folder / 'assets' / 'nested', client.hub.cwd)
     (folder / 'private.txt').write_text('must not be served')
     (folder / '.hidden.json').write_text('{}')
     (folder / '.hidden-dir').mkdir()
     (folder / '.hidden-dir' / 'data.json').write_text('{}')
-    for path in ('../outside.css', '%2e%2e/outside.css', '%2fetc/hosts', 'secret.css', 'private.txt',
+    for path in ('../outside.css', '%2e%2e/outside.css', '%2fetc/hosts', alias, 'private.txt',
                  'assets/nested/outside.css', 'assets/%2e%2e/%2e%2e/auth.json', '%00.css', '..%5coutside.css',
                  '', 'assets/', '/etc/hosts', 'missing.css', '.hidden.json', '.hidden-dir/data.json'):
         assert fetch(base + path)[0] == 404
@@ -140,5 +157,6 @@ def test_preview_service_starts_lazily_and_closes_with_app(client, document):
     service = client.hub.html_previews
     httpd = service.httpd
     assert httpd is not None
+    client.httpd.shutdown()
     client.httpd.server_close()
     assert service.httpd is None and not service.roots and httpd.socket.fileno() == -1

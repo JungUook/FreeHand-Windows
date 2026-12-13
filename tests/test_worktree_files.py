@@ -49,7 +49,7 @@ def add_worktree(client, target, branch="release-demo"):
     git(client.hub.cwd, "worktree", "add", "-b", branch, str(target))
     notes = target / "docs" / "release notes 中文.md"
     notes.parent.mkdir()
-    notes.write_text("# Release notes\n\nPrepared in an isolated worktree.\n", encoding="utf-8")
+    notes.write_bytes(b"# Release notes\n\nPrepared in an isolated worktree.\n")
     return notes
 
 
@@ -97,7 +97,8 @@ def test_unrelated_repositories_parent_paths_and_symlink_escapes_stay_blocked(pr
     secret.write_text("Private demo file", encoding="utf-8")
     (tmp_path / "private.md").write_text("Outside the worktree", encoding="utf-8")
     alias = notes.parent / "escape.md"
-    alias.symlink_to(secret)
+    from platform_files import link
+    alias = link(alias, secret)
     prefix = tmp_path / "release-other"
     prefix.mkdir()
     (prefix / "private.md").write_text("Not the release worktree", encoding="utf-8")
@@ -134,7 +135,8 @@ def test_replaced_worktree_symlink_does_not_authorize_another_repository(project
     notes.parents[1].rename(target)
     (target / ".git").unlink()
     repo(target)
-    (tmp_path / "release").symlink_to(target, target_is_directory=True)
+    from platform_files import link
+    link(tmp_path / "release", target)
     assert client.request(endpoint(sid, "file-preview", notes))[0] == 404
 
 
@@ -272,7 +274,8 @@ def test_worktree_markdown_preview_and_context_actions(project, tmp_path, chrome
 @pytest.mark.parametrize("mode", ["truncated", "prunable", "bare"])
 def test_incomplete_or_inactive_worktree_listings_do_not_grant_access(project, tmp_path, monkeypatch, mode):
     client, sid = project
-    notes = add_worktree(client, tmp_path / 'release "quoted" 中文')
+    name = 'release “quoted” 中文' if server.os.name == "nt" else 'release "quoted" 中文'
+    notes = add_worktree(client, tmp_path / name)
     assert client.request(endpoint(sid, "file-preview", notes))[0] == 200
     real_git = workbench.git
 

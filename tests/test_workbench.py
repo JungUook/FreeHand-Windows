@@ -203,7 +203,8 @@ def test_terminal_interaction_interrupt_and_owner_isolation(client):
     def output():
         return get(client, "terminals", sid, id=tid)[1]["items"][0]["output"]
     wait_until(lambda: "term-ready" in output(), what="interactive terminal output")
-    post(client, "terminal", sid, action="input", id=tid, text="sleep 30\n")
+    post(client, "terminal", sid, action="input", id=tid, text="printf 'sleep-%s\\n' started; sleep 30\n")
+    wait_until(lambda: "sleep-started" in output(), what="the terminal to start the interruptible command")
     time.sleep(0.2)
     assert post(client, "terminal", sid, action="input", id=tid, text="\x03")[0] == 200
     if sys.platform == "win32":
@@ -213,9 +214,11 @@ def test_terminal_interaction_interrupt_and_owner_isolation(client):
     wait_until(lambda: "after-interrupt" in output(), what="terminal interrupt")
     assert post(client, "terminal", sid, action="resize", id=tid, rows=40, cols=110)[0] == 200
     if sys.platform == "win32":
-        # ConPTY may ask for the new cursor position after a resize, as handled by web/terminal.js.
-        wait_until(lambda: "\x1b[6n" in output(), what="cursor query")
-        post(client, "terminal", sid, action="input", id=tid, text="\x1b[4;3R")
+        # ConPTY can resize in place without emitting a cursor-position request.
+        if "\x1b[6n" in output():
+            post(client, "terminal", sid, action="input", id=tid, text="\x1b[4;3R")
+        post(client, "terminal", sid, action="input", id=tid, text="stty size\n")
+        wait_until(lambda: "40 110" in output(), what="updated terminal size")
     assert post(client, "terminal", sid, action="close", id=tid)[0] == 200
     assert not get(client, "terminals", sid)[1]["items"]
     assert client.hub.controller(sid).agent.meta["model_calls"] == 0

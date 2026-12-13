@@ -29,7 +29,8 @@ let allowedOrigin = null;                             // updated whenever keepSe
 // An app started from the Finder or a launcher does not get the shell's PATH, so the usual install locations are
 // looked at too. FREEHAND_BIN names the command outright.
 function findFreehand() {
-  if (process.env.FREEHAND_BIN) return process.env.FREEHAND_BIN;
+  const safe = (file) => process.platform !== "win32" || (file && /^[a-z]:[\\/]/i.test(file));
+  if (process.env.FREEHAND_BIN && safe(process.env.FREEHAND_BIN)) return process.env.FREEHAND_BIN;
   if (!app.isPackaged) {
     const local = path.join(__dirname, "..", ".venv", process.platform === "win32" ? "Scripts" : "bin",
       process.platform === "win32" ? "freehand.exe" : "freehand");
@@ -39,10 +40,12 @@ function findFreehand() {
   const bundled = path.join(process.resourcesPath || __dirname, "freehand", executable);
   try { fs.accessSync(bundled, fs.constants.X_OK); return bundled; } catch { /* development checkout */ }
   const chosen = readState().cli;
-  if (chosen) { try { fs.accessSync(chosen, fs.constants.X_OK); return chosen; } catch { /* moved */ } }
+  if (chosen && safe(chosen)) { try { fs.accessSync(chosen, fs.constants.X_OK); return chosen; } catch { /* moved */ } }
   const dirs = [...(process.env.PATH || "").split(path.delimiter), path.join(os.homedir(), ".local", "bin"),
                 "/opt/homebrew/bin", "/usr/local/bin"];
   for (const dir of dirs) {
+    if (!safe(dir) || (process.platform === "win32" && process.cwd &&
+        path.resolve(dir).toLowerCase() === process.cwd().toLowerCase())) continue;
     const candidate = path.join(dir, executable);
     try {
       fs.accessSync(candidate, fs.constants.X_OK);

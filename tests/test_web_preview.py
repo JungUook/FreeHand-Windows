@@ -237,7 +237,12 @@ def test_image_file_entry_points_share_popup(preview, launches, entry):
 
 def test_image_symlink_with_document_name_uses_server_type(preview, launches):
     page, sid, cwd = preview
-    (cwd / 'alias.txt').symlink_to(cwd / 'figure.png')
+    try:
+        (cwd / 'alias.txt').symlink_to(cwd / 'figure.png')
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        pytest.skip("File aliases with a different suffix require Windows symbolic link privileges")
     open_pdf(page)
     page.eval("log.append(sayNode('[Image alias](alias.txt)'))")
     click(page, '[data-file="alias.txt"]')

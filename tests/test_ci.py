@@ -299,7 +299,12 @@ def chrome_bundle(tmp_path, name='arm64'):
     resources = bundle / 'Contents/Resources'
     resources.mkdir()
     (resources / 'version').write_text('test version')
-    (resources / 'current').symlink_to('version')
+    try:
+        (resources / 'current').symlink_to('version')
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        (resources / 'current').write_text('test version')
     return binary
 
 
@@ -310,7 +315,8 @@ def test_prepare_chrome_restores_app_bundle_and_preserves_resources_and_source(t
     assert prepared.read_text() == binary.read_text() == 'fake executable'
     assert os.access(prepared, os.X_OK)
     resource = prepared.parents[1] / 'Resources/current'
-    assert resource.is_symlink() and resource.read_text() == 'test version'
+    original = binary.parents[1] / 'Resources/current'
+    assert resource.is_symlink() == original.is_symlink() and resource.read_text() == 'test version'
 
 
 @pytest.mark.parametrize('platform,bundle', [('Linux', 'chrome-linux'), ('macOS', 'Chrome.app')])

@@ -90,7 +90,9 @@ class PreviewHandler(BaseHTTPRequestHandler):
                 self.respond(404, b"Preview file not found.")
                 return
             path = root.joinpath(*relative).resolve()
-            if root not in path.parents or path.suffix.lower() not in TYPES or not path.is_file():
+            # On Windows an 8.3 alias can hide a leading dot. Recheck all components after canonicalization.
+            if (root not in path.parents or any(part.startswith(".") for part in path.relative_to(root).parts)
+                    or path.suffix.lower() not in TYPES or not path.is_file()):
                 self.respond(404, b"Preview file not found.")
                 return
             with path.open("rb") as stream:

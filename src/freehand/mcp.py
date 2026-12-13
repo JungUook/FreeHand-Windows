@@ -75,10 +75,10 @@ class Stdio:
         value = str if spec.get("_literal") else expand
         env = {**os.environ, **{str(k): value(v) for k, v in (spec.get("env") or {}).items()}}
         argv = [str(spec["command"]), *map(str, spec.get("args") or [])]
-        if os.name == "nt":
-            from freehand.windows_tools import server_command
-            argv = server_command(argv)
         try:
+            if os.name == "nt":
+                from freehand.windows_tools import server_command
+                argv = server_command(argv)
             self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                          env=env, cwd=spec.get("cwd") or None,
                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -434,6 +434,20 @@ def serve_daemon(name: str, spec: dict[str, Any], idle_s: float = DAEMON_IDLE_S)
     return 0
 
 
+def start_daemon(argv: list[str]) -> subprocess.Popen:
+    options = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   start_new_session=True)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if os.name == "nt":
+        try:
+            return subprocess.Popen(argv, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **options)
+        except PermissionError as exc:
+            if exc.winerror != 5:
+                raise
+            # A parent job outside Freehand may disallow independent processes.
+    return subprocess.Popen(argv, creationflags=flags, **options)
+
+
 class PersistentClient:
     """Talks to a persistent stdio MCP daemon (starting it on demand); same interface as Client."""
 
@@ -451,9 +465,7 @@ class PersistentClient:
                 _unlink_socket(self.sock, sock_id)
         # The desktop app's bundled CLI is a frozen binary that takes Freehand's arguments, not Python's -m.
         prefix = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, "-m", "freehand"]
-        subprocess.Popen([*prefix, "mcp", "_daemon", self.name],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        start_daemon([*prefix, "mcp", "_daemon", self.name])
         deadline = time.time() + min(15.0, self.timeout)
         while time.time() < deadline:
             if self.sock.exists():

@@ -35,8 +35,12 @@ def existing(raw: str, cwd: Path) -> Path | None:
     """The file *raw* names, relative to *cwd* unless absolute; a typed or copied screenshot name with a plain space
     before AM/PM also finds the file macOS wrote with a narrow no-break space there, and the other way round."""
     if os.name == "nt":
-        from freehand.windows_tools import native_path
+        from freehand.windows_tools import native_path, remote
         raw = native_path(raw)
+        if remote(raw):
+            return None
+    if os.name == "nt" and raw.startswith("~/") and os.environ.get("HOME"):
+        raw = str(Path(os.environ["HOME"]) / raw[2:])
     path = Path(raw).expanduser()
     path = path if path.is_absolute() else cwd / path
     if path.is_file():
@@ -53,6 +57,10 @@ def _image_file(raw: str, cwd: Path, *, shell_escaped: bool) -> Path | None:
     path = existing(raw, cwd)
     if path is not None:
         return path
+    if os.name == "nt" and shell_escaped and "\\ " in raw:
+        path = existing(raw.replace("\\ ", " "), cwd)
+        if path is not None:
+            return path
     if PureWindowsPath(raw).is_absolute():
         # Terminal can paste Windows paths into WSL unchanged; wslpath knows the actual drive and UNC mounts.
         if sys.platform != "linux":
@@ -109,7 +117,7 @@ class FileIndex:
         return found[:MAX_FILES]
 
     def matches(self, query: str, limit: int = 30) -> list[str]:
-        q = query.lower()
+        q = query.lower().replace(os.sep, "/")
 
         def rank(path: str) -> int | None:
             p, base = path.lower(), path.rsplit("/", 1)[-1].lower()
@@ -150,7 +158,7 @@ class ProjectHistory(FileHistory):
         if os.path.exists(self.filename):
             with open(self.filename, "rb") as f:
                 for raw in f:
-                    line = raw.decode("utf-8", errors="replace")
+                    line = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
                     if line.startswith("+"):
                         lines.append(line[1:])
                         continue
@@ -212,7 +220,7 @@ def clipboard_image() -> bytes | None:
     """The image on the clipboard as PNG bytes, or None. macOS reads it with osascript (PNG, or TIFF converted with
     sips); Linux with wl-paste on Wayland or xclip on X11."""
     try:
-        if os.name == "nt":
+        if sys.platform == "win32":
             script = ("Add-Type -AssemblyName System.Windows.Forms; "
                       "$image = [Windows.Forms.Clipboard]::GetImage(); "
                       "if ($image) { $data = New-Object IO.MemoryStream; "
@@ -284,7 +292,7 @@ def run_shell(command: str, cwd: Path, max_chars: int = 40000,
     except BaseException:                         # Ctrl-C in the terminal: the command goes with it
         stop_shell(proc)
         raise
-    text = b"".join(chunks).decode("utf-8", "replace")
+    text = shellenv.decode_output(b"".join(chunks))
     if os.name == "nt":
         text = text.replace("\r\n", "\n")
     return proc.returncode, truncate_middle(text, max_chars, None)
@@ -293,7 +301,7 @@ def run_shell(command: str, cwd: Path, max_chars: int = 40000,
 def shown_so_far(chunks: list[bytes], limit: int = 200_000) -> str:
     """The end of what a running command has written, as text, for its live tail: a line a progress bar redraws
     with carriage returns as it now stands."""
-    text = b"".join(chunks[-200:])[-limit:].decode("utf-8", "replace").replace("\r\n", "\n")
+    text = shellenv.decode_output(b"".join(chunks[-200:])[-limit:]).replace("\r\n", "\n")
     return "\n".join(line.rstrip("\r").rsplit("\r", 1)[-1] for line in text.split("\n"))
 
 

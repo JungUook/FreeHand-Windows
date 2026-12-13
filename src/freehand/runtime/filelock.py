@@ -24,21 +24,76 @@ else:
         # Lock beyond EOF so readers can still inspect the file. The OS also releases the lock on close or process exit.
         handle = wintypes.HANDLE(msvcrt.get_osfhandle(file if isinstance(file, int) else file.fileno()))
         offset = Overlapped(offset=1 << 32)
-        if flags == LOCK_UN:
-            ok = kernel.UnlockFileEx(handle, 0, 1, 0, ctypes.byref(offset))
-        else:
-            mode = (2 if flags & LOCK_EX else 0) | (1 if flags & LOCK_NB else 0)
-            ok = kernel.LockFileEx(handle, mode, 0, 1, 0, ctypes.byref(offset))
-        if not ok:
+        requested = flags & ~LOCK_NB
+        if requested not in (LOCK_EX, LOCK_SH, LOCK_UN):
+            raise ValueError("invalid lock mode")
+        # File objects own their mode. Never cache a raw descriptor number across close/reopen.
+        previous = getattr(file, "_freehand_lock", None)
+        if previous == requested and requested != LOCK_UN:
+            return
+        if previous or isinstance(file, int) or requested == LOCK_UN:
+            if not kernel.UnlockFileEx(handle, 0, 1, 0, ctypes.byref(offset)):
+                error = ctypes.get_last_error()
+                if error != 158:  # ERROR_NOT_LOCKED
+                    raise ctypes.WinError(error)
+            if previous:
+                file._freehand_lock = None
+        if requested == LOCK_UN:
+            return
+        mode = (2 if requested == LOCK_EX else 0) | (1 if flags & LOCK_NB else 0)
+        if not kernel.LockFileEx(handle, mode, 0, 1, 0, ctypes.byref(offset)):
             error = ctypes.get_last_error()
             if error == 33:  # ERROR_LOCK_VIOLATION
                 raise BlockingIOError("File is already locked")
             raise ctypes.WinError(error)
+        if not isinstance(file, int):
+            file._freehand_lock = requested
+
+
+def private_output(path: Path) -> int:
+    """A fresh staging file with no inherited grants, even in an existing shared directory."""
+    if os.name != "nt":
+        return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("descriptor", wintypes.LPVOID), ("inherit", wintypes.BOOL)]
+
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    descriptor = wintypes.LPVOID()
+    # Protected DACL, full control for OWNER RIGHTS, SYSTEM and local administrators.
+    acl = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)"
+    if not security.ConvertStringSecurityDescriptorToSecurityDescriptorW(acl, 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        attrs = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False)
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        handle = kernel.CreateFileW(str(path), 0x40000000, 0, ctypes.byref(attrs), 1, 0x80, None)
+        if handle == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.LocalFree(descriptor)
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+        raise
+
+
+def read_text(path: Path) -> str:
+    """The CRT may map a concurrent MoveFileEx to EACCES with no winerror on open."""
+    for delay in (.002, .005, .01, .02, .05, .1, .2):
+        try:
+            return path.read_text(encoding="utf-8")
+        except PermissionError:
+            if os.name != "nt":
+                raise
+            time.sleep(delay)
+    return path.read_text(encoding="utf-8")
 
 
 def replace(source: Path, target: Path) -> None:
     """Keep writes atomic when another window is briefly reading a session or its settings."""
-    deadline = time.monotonic() + 1
+    deadline = time.monotonic() + 5
     delay = .002
     while True:
         try:
@@ -47,6 +102,11 @@ def replace(source: Path, target: Path) -> None:
         except PermissionError as exc:
             # Windows readers normally open without FILE_SHARE_DELETE. Never fall back to truncating the target.
             if getattr(exc, "winerror", None) not in (5, 32) or time.monotonic() >= deadline:
+                if os.name == "nt":
+                    try:
+                        source.unlink(missing_ok=True)
+                    except OSError:
+                        pass  # Keep the original failure if the scanner also holds the staging file.
                 raise
             time.sleep(delay)
             delay = min(.05, 2 * delay)
@@ -62,4 +122,5 @@ def session_path(directory: Path) -> Path:
     return directory / ".state" / "session.lock"
 
 
-__all__ = ["replace", "session_path", "LOCK_EX", "LOCK_NB", "LOCK_SH", "LOCK_UN", "flock"]
+__all__ = ["private_output", "read_text", "replace", "session_path",
+           "LOCK_EX", "LOCK_NB", "LOCK_SH", "LOCK_UN", "flock"]

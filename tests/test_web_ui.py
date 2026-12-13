@@ -55,8 +55,8 @@ def test_preview_is_readonly_capped_authenticated_and_root_restricted(client):
     assert client.request(prefix + "binary.bin")[0] == 415
     (client.hub.cwd / "large.txt").write_bytes(b"x" * (server.TEXT_PREVIEW_MAX + 1))
     assert client.request(prefix + "large.txt")[0] == 413
-    (client.hub.cwd / "escape.txt").symlink_to("/etc/hosts")
-    for path in ("escape.txt", "/etc/hosts", "missing.txt", "file://remote/etc/hosts", "", "%00"):
+    from platform_files import outside
+    for path in (outside(client.hub.cwd), "/etc/hosts", "missing.txt", "file://remote/etc/hosts", "", "%00"):
         assert client.request(prefix + quote(path, safe=""))[0] in (400, 404)
     (client.hub.cwd / "中文.md").write_text("# 标题\n\n**正文**")
     assert client.request(prefix + quote("中文.md"))[1]["text"].startswith("# 标题")
