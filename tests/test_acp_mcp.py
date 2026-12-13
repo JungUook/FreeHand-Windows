@@ -176,6 +176,17 @@ for line in sys.stdin:
     finally:
         b.close()
     assert proc.poll() is not None
+    if os.name == "nt":
+        import _winapi
+        try:
+            handle = _winapi.OpenProcess(0x100000, False, child)
+        except OSError:
+            return
+        try:
+            assert _winapi.WaitForSingleObject(handle, 1000) == 0
+        finally:
+            _winapi.CloseHandle(handle)
+        return
     for _ in range(50):
         try:
             os.kill(child, 0)
@@ -248,7 +259,7 @@ def test_failed_broker_setup_releases_lease_and_private_socket(tmp_path, monkeyp
         return root
 
     def fail_marker(path, data):
-        if str(path).endswith(acp_mcp.MARKER):
+        if path.as_posix().endswith(acp_mcp.MARKER):
             raise OSError("disk write failed")
         original_write(path, data)
 

@@ -392,9 +392,9 @@ def test_gc_keeps_a_recent_snapshot_of_a_missing_workdir_and_the_trace_of_a_tras
 
 @pytest.mark.parametrize("has_lock_file", [True, False], ids=["ran", "never-ran"])
 def test_trash_keeps_the_session_lock_until_the_folder_has_moved(has_lock_file, isolated_home, monkeypatch):
-    import fcntl
+    from freehand.runtime import filelock as fcntl
     folder = session.create(None, interactive=True)
-    lock = folder / ".state" / "session.lock"
+    lock = fcntl.session_path(folder)
     lock.parent.mkdir(parents=True, exist_ok=True)
     lock.unlink(missing_ok=True)
     if has_lock_file:

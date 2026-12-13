@@ -14,6 +14,7 @@ from typing import Any, Iterable
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
 
+from freehand.runtime import shellenv
 from freehand.runtime.agent import image_part, truncate_middle
 from freehand.session import GIT
 
@@ -33,6 +34,9 @@ IMAGE_RE = re.compile(r"""'([^']+?\.(?:png|jpe?g|gif|webp))'|"([^"]+?\.(?:png|jp
 def existing(raw: str, cwd: Path) -> Path | None:
     """The file *raw* names, relative to *cwd* unless absolute; a typed or copied screenshot name with a plain space
     before AM/PM also finds the file macOS wrote with a narrow no-break space there, and the other way round."""
+    if os.name == "nt":
+        from freehand.windows_tools import native_path
+        raw = native_path(raw)
     path = Path(raw).expanduser()
     path = path if path.is_absolute() else cwd / path
     if path.is_file():
@@ -90,7 +94,7 @@ class FileIndex:
         try:
             # NUL delimiters preserve names that Git otherwise quotes, including tabs, quotes and backslashes.
             out = subprocess.run([*GIT, "ls-files", "-z", "-co", "--exclude-standard"],
-                                 cwd=self.root, capture_output=True, text=True, timeout=5)
+                                 cwd=self.root, capture_output=True, encoding="utf-8", errors="replace", timeout=5)
             if out.returncode == 0:
                 return [f for f in out.stdout.split("\0") if f and not GENERATED.search(f)][:MAX_FILES]
         except (OSError, subprocess.SubprocessError):
@@ -98,7 +102,7 @@ class FileIndex:
         found: list[str] = []
         for dirpath, dirnames, filenames in os.walk(self.root):
             dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
-            rel = os.path.relpath(dirpath, self.root)
+            rel = Path(dirpath).relative_to(self.root).as_posix()
             found += [p for p in (f if rel == "." else f"{rel}/{f}" for f in filenames) if not GENERATED.search(p)]
             if len(found) >= MAX_FILES:
                 break
@@ -208,6 +212,16 @@ def clipboard_image() -> bytes | None:
     """The image on the clipboard as PNG bytes, or None. macOS reads it with osascript (PNG, or TIFF converted with
     sips); Linux with wl-paste on Wayland or xclip on X11."""
     try:
+        if os.name == "nt":
+            script = ("Add-Type -AssemblyName System.Windows.Forms; "
+                      "$image = [Windows.Forms.Clipboard]::GetImage(); "
+                      "if ($image) { $data = New-Object IO.MemoryStream; "
+                      "$image.Save($data, [Drawing.Imaging.ImageFormat]::Png); "
+                      "$data.WriteTo([Console]::OpenStandardOutput()) }")
+            powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+            result = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+                                    capture_output=True, timeout=8, creationflags=subprocess.CREATE_NO_WINDOW)
+            return result.stdout or None
         if sys.platform == "darwin":
             with tempfile.TemporaryDirectory() as tmp:
                 for cls, name in (("PNGf", "clip.png"), ("TIFF", "clip.tiff")):
@@ -255,8 +269,7 @@ def run_shell(command: str, cwd: Path, max_chars: int = 40000,
     """Run the person's own `!command` in their shell environment. Returns (exit code, output, middle-truncated).
     *started* is given the process, so that it can be stopped (the page's Esc); it runs in a group of its own, so
     stopping it stops what it started too. *output* gets the output as it comes, for the screen to show it live."""
-    proc = subprocess.Popen(["bash", "-lc", command], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            stdin=subprocess.DEVNULL, start_new_session=True)
+    proc = shellenv.bash(command, cwd, subprocess.PIPE)
     if started:
         started(proc)
     chunks = output if output is not None else []
@@ -271,7 +284,10 @@ def run_shell(command: str, cwd: Path, max_chars: int = 40000,
     except BaseException:                         # Ctrl-C in the terminal: the command goes with it
         stop_shell(proc)
         raise
-    return proc.returncode, truncate_middle(b"".join(chunks).decode("utf-8", "replace"), max_chars, None)
+    text = b"".join(chunks).decode("utf-8", "replace")
+    if os.name == "nt":
+        text = text.replace("\r\n", "\n")
+    return proc.returncode, truncate_middle(text, max_chars, None)
 
 
 def shown_so_far(chunks: list[bytes], limit: int = 200_000) -> str:
@@ -282,13 +298,12 @@ def shown_so_far(chunks: list[bytes], limit: int = 200_000) -> str:
 
 
 def stop_shell(proc: Any) -> None:
-    import signal
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        shellenv.kill_group(proc, gentle=True)
         proc.wait(2)
     except (OSError, subprocess.TimeoutExpired):
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            shellenv.kill_group(proc)
         except OSError:
             pass
     proc.wait()

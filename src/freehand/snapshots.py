@@ -103,7 +103,8 @@ class Snapshots:
         self._flocked = False
         self._ignore_case: bool | None = None
         home = Path.home().resolve()
-        if workdir.resolve() in (home, Path("/")):
+        root = workdir.resolve()
+        if root == home or root.parent == root:
             self.disabled = f"undo is off when working directly in {workdir}"
             self._permanent_disabled = True
 
@@ -129,7 +130,7 @@ class Snapshots:
             with open(self.git_dir / "freehand.lock", "a+") as f:
                 flocked = False
                 try:
-                    import fcntl
+                    from freehand.runtime import filelock as fcntl
                     fcntl.flock(f, fcntl.LOCK_EX)
                     flocked = True
                 except (ImportError, OSError):   # pragma: no cover  (no flock: the thread lock still holds)
@@ -153,12 +154,15 @@ class Snapshots:
         if self._ignore_case is None:
             self._ignore_case = ignores_case(self.workdir)
         case = ["-c", "core.ignorecase=true"] if self._ignore_case else []
+        if os.name == "nt":
+            # A snapshot must preserve the original bytes even with Git for Windows' default autocrlf.
+            case += ["-c", "core.autocrlf=false", "-c", "core.longpaths=true"]
         with self._locked():
             try:
                 out = subprocess.run(
                     [*GIT, *case, f"--git-dir={self.git_dir}", f"--work-tree={self.workdir}", *IDENTITY, *args],
-                    cwd=self.workdir, capture_output=True, encoding="utf-8", errors="replace", timeout=TIMEOUT_S,
-                    env=env)
+                    cwd=self.workdir, stdin=subprocess.DEVNULL, capture_output=True,
+                    encoding="utf-8", errors="replace", timeout=TIMEOUT_S, env=env)
             except FileNotFoundError:
                 self._permanent_disabled = True
                 raise SnapshotError("git is not installed") from None
@@ -186,6 +190,11 @@ class Snapshots:
                 (self.git_dir / "info").mkdir(exist_ok=True)
                 with open(self.git_dir / "info" / "exclude", "a", encoding="utf-8") as f:
                     f.write("\n".join(ALWAYS_LEFT_OUT) + "\n")
+                    # A portable data folder inside a project must not snapshot its own object store or credentials.
+                    from freehand.runtime.auth import home
+                    private = home().resolve()
+                    if self.workdir.resolve() in private.parents:
+                        f.write("/" + _literal(private.relative_to(self.workdir.resolve()).as_posix()) + "/\n")
                 (self.git_dir / "workdir").write_text(str(self.workdir.resolve()) + "\n", encoding="utf-8")
                 self._borrow_objects()
             # A nested repository with no commit yet cannot be a gitlink, and `add -A` fails on it (which turned undo
@@ -199,21 +208,22 @@ class Snapshots:
         """In a git repository: read the project's objects instead of storing a copy (never written to)."""
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         try:
-            out = subprocess.run([*GIT, "rev-parse", "--git-common-dir"], cwd=self.workdir, capture_output=True,
-                                 text=True, timeout=TIMEOUT_S, env=env)
+            out = subprocess.run([*GIT, "rev-parse", "--git-common-dir"], cwd=self.workdir, stdin=subprocess.DEVNULL,
+                                 capture_output=True, encoding="utf-8", errors="replace", timeout=TIMEOUT_S, env=env)
         except (OSError, subprocess.SubprocessError):
             return
         common = out.stdout.strip() if out.returncode == 0 else ""
         objects = (self.workdir / common).resolve() / "objects" if common else None
         if objects and objects.is_dir() and objects.resolve() != (self.git_dir / "objects").resolve():
             (self.git_dir / "objects" / "info").mkdir(parents=True, exist_ok=True)
-            (self.git_dir / "objects" / "info" / "alternates").write_text(str(objects) + "\n", encoding="utf-8")
+            (self.git_dir / "objects" / "info" / "alternates").write_bytes((objects.as_posix() + "\n").encode())
 
     def _has_commit(self, path: str) -> bool:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         try:
             return subprocess.run([*GIT, "rev-parse", "--verify", "-q", "HEAD"], cwd=self.workdir / path,
-                                  capture_output=True, timeout=TIMEOUT_S, env=env).returncode == 0
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT_S,
+                                  env=env).returncode == 0
         except (OSError, subprocess.SubprocessError):
             return False
 
@@ -362,8 +372,8 @@ class Snapshots:
 
     def _blob(self, oid: str) -> bytes:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        out = subprocess.run([*GIT, f"--git-dir={self.git_dir}", "cat-file", "blob", oid], capture_output=True,
-                             timeout=TIMEOUT_S, env=env)
+        out = subprocess.run([*GIT, f"--git-dir={self.git_dir}", "cat-file", "blob", oid], stdin=subprocess.DEVNULL,
+                             capture_output=True, timeout=TIMEOUT_S, env=env)
         if out.returncode != 0:
             raise SnapshotError(out.stderr.decode("utf-8", "replace").strip()[:500])
         return out.stdout
@@ -385,7 +395,8 @@ class Snapshots:
                 (Path(tmp) / name).write_bytes(data)
                 names.append(str(Path(tmp) / name))
             try:
-                out = subprocess.run([*GIT, "merge-file", "-p", *names], capture_output=True, timeout=TIMEOUT_S)
+                out = subprocess.run([*GIT, "merge-file", "-p", *names], stdin=subprocess.DEVNULL,
+                                     capture_output=True, timeout=TIMEOUT_S)
             except (OSError, subprocess.SubprocessError):
                 return None
         return out.stdout if out.returncode == 0 else None

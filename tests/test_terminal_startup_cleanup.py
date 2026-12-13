@@ -1,6 +1,11 @@
 """An unsuccessful PTY setup must not consume a pair of file descriptors."""
 from __future__ import annotations
 
+import sys as _sys
+if _sys.platform == "win32":
+    import pytest as _pytest
+    _pytest.skip("POSIX pseudo-terminal tests", allow_module_level=True)
+
 import fcntl
 
 import pytest

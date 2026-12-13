@@ -122,8 +122,13 @@ def linked_file(c: Controller, raw: str) -> Path:
     if raw.startswith(("//", "\\")) or any(ord(ch) < 32 for ch in raw):
         raise ApiError(400, "That is not a local file path.")
     workdir = Path(c.agent.cfg.get("workdir") or c.cwd).expanduser().resolve()
-    roots = {workdir, c.dir.resolve(), Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve()}
+    roots = {workdir, c.dir.resolve(), Path(tempfile.gettempdir()).resolve()}
+    if os.name != "nt":
+        roots.add(Path("/tmp").resolve())
     try:
+        if os.name == "nt":
+            from freehand.windows_tools import native_path
+            raw = native_path(raw)
         path = Path(raw).expanduser()
         path = (path if path.is_absolute() else workdir / path).resolve()
         if (not any(path == r or r in path.parents for r in roots)
@@ -221,6 +226,13 @@ def linked_file_action(path: Path, action: str, *, browser_url: str = "", editor
     try:
         if sys.platform == "win32" and action in ("open", "browser"):
             os.startfile(target)
+            return
+        if os.name == "nt" and action == "reveal":
+            subprocess.Popen(args, creationflags=subprocess.CREATE_NO_WINDOW)
+            return
+        if os.name == "nt" and action == "editor":
+            from freehand.windows_tools import open_editor
+            open_editor(args)
             return
         # Paths are absolute, separate argv entries: spaces, quotes and shell syntax are just filename characters.
         result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -696,7 +708,7 @@ class Hub:
             names = []
             for root, dirs, found in os.walk(cwd):
                 dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", "__pycache__")]
-                names += [os.path.relpath(os.path.join(root, f), cwd) for f in found]
+                names += [(Path(root) / f).relative_to(cwd).as_posix() for f in found]
                 if len(names) > FILES_MAX:
                     break
         q = q.lower()

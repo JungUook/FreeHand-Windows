@@ -4,7 +4,6 @@ from __future__ import annotations
 import io
 import os
 import re
-import termios
 import threading
 from types import SimpleNamespace
 
@@ -22,7 +21,11 @@ from rich.text import Text
 from fakes import FakeResponses, say
 from freehand import session, style, tui, ui
 from freehand.terminal_theme import ColorParser, TerminalTheme
-from pty_driver import Pty, environment
+if os.name != "nt":
+    import termios
+    from pty_driver import Pty, environment
+else:
+    Pty = object
 from repl_driver import Driver, wait_until
 
 
@@ -277,6 +280,7 @@ class ColorTerminal(Pty):
             pending = pending[end:][-64:]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX termios")
 @pytest.mark.parametrize("notifications", [False, True])
 def test_fullscreen_cli_follows_or_rechecks_background_and_restores_terminal(tmp_path, isolated_home, notifications):
     configure(tmp_path)
@@ -348,6 +352,7 @@ def test_no_response_keeps_the_current_palette_and_input_usable(tmp_path, monkey
         drv.quit()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX termios")
 @pytest.mark.parametrize("theme", ["light", "dark"])
 def test_explicit_theme_at_startup_never_subscribes(tmp_path, isolated_home, theme):
     configure(tmp_path, theme)

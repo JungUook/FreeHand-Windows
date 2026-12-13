@@ -564,6 +564,13 @@ def copy_to_clipboard(text: str, output: Any) -> None:
     import base64
     import shutil
     import subprocess
+    if os.name == "nt" and not os.environ.get("SSH_CONNECTION"):
+        try:
+            subprocess.run(["clip.exe"], input=text.encode("utf-16le"), timeout=2, check=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
     for cmd in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]):
         if shutil.which(cmd[0]) and not os.environ.get("SSH_CONNECTION"):
             try:
@@ -595,8 +602,12 @@ def editor_command(path: str, text: str) -> list[str]:
     command line takes a place to start at: going on from where the input left off."""
     import shlex
     import shutil
-    raw = os.environ.get("VISUAL") or os.environ.get("EDITOR") or ("nano" if shutil.which("nano") else "vi")
-    argv = shlex.split(raw) or ["vi"]
+    raw = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+    if os.name == "nt":
+        from freehand.windows_tools import split_command
+        argv = split_command(raw or "notepad.exe")
+    else:
+        argv = shlex.split(raw or ("nano" if shutil.which("nano") else "vi")) or ["vi"]
     lines = text.split("\n")
     line, col = len(lines), len(lines[-1]) + 1
     found = shutil.which(argv[0])

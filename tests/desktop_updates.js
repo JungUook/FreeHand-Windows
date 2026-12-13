@@ -5,7 +5,8 @@ const { createUpdates, publishedReleases, latestRelease, installerURL, prepareMa
   = require("../desktop/updates");
 const base = "https://github.com/microsoft/FreeHand/releases";
 function release(version = "0.2.0", changes = {}) {
-  const names = [`Freehand-${version}-arm64.dmg`, `Freehand-${version}.dmg`, `Freehand-${version}.AppImage`,
+  const names = [`Freehand-${version}-windows-x64.exe`,
+    `Freehand-${version}-arm64.dmg`, `Freehand-${version}.dmg`, `Freehand-${version}.AppImage`,
     `freehand-desktop_${version}_amd64.deb`, `freehand-desktop-${version}.x86_64.rpm`];
   return { tag_name: `v${version}`, draft: false, prerelease: true,
     assets: names.map((name) => ({ name, browser_download_url: `${base}/download/v${version}/${name}` })), ...changes };
@@ -78,6 +79,15 @@ test("manual links select the exact architecture and package, never arbitrary as
   const malicious = release();
   malicious.assets.forEach((asset) => { asset.browser_download_url = "https://example.invalid/installer"; });
   assert.equal(installerURL(malicious, "darwin", "arm64"), null);
+});
+
+test("unsigned Windows builds only offer a matching manual download", async () => {
+  const f = fixture({ platform: "win32", arch: "x64" }); f.answers.push(0);
+  await f.check();
+  assert.equal(f.count("updater"), 0);
+  const download = f.calls.find(([name]) => name === "open")[1];
+  assert.equal(download, base + "/download/v0.2.0/Freehand-0.2.0-windows-x64.exe");
+  assert.equal(installerURL(release(), "win32", "arm64"), null);
 });
 
 test("unsigned Mac uses the matching manual installer, without loading the native updater", async () => {

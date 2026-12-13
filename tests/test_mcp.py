@@ -202,9 +202,6 @@ def test_the_model_reaches_a_server_with_a_command(stdio_server, tmp_path):
 
 
 def test_persistent_server_timeout_and_closed_stdout_report_mcp_error(tmp_path, capsys):
-    if not hasattr(socket, "AF_UNIX"):
-        pytest.skip("Unix sockets required")
-
     slow = tmp_path / "slow_mcp.py"
     slow.write_text(
         "import json, sys, time\n"

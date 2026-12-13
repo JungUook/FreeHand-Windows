@@ -77,7 +77,7 @@ async function check() {
 
   const main = fs.readFileSync(path.join(__dirname, "..", "desktop", "main.js"), "utf8");
   const accessible = new Set(["/repo/.venv/bin/freehand", "/resources/freehand/freehand", "/installed/freehand"]);
-  const context = vm.createContext({ __dirname: "/repo/desktop", path, os, app: { isPackaged: false },
+  const context = vm.createContext({ __dirname: "/repo/desktop", path: path.posix, os, app: { isPackaged: false },
     process: { env: { PATH: "/installed" }, platform: "darwin", resourcesPath: "/resources" },
     fs: { constants: { X_OK: 1 }, accessSync(file) { if (!accessible.has(file)) throw new Error("missing"); } },
     readState: () => ({}),
@@ -94,6 +94,21 @@ async function check() {
   accessible.delete("/repo/.venv/bin/freehand");
   accessible.delete("/resources/freehand/freehand");
   assert.equal(cli(), "/installed/freehand");
+
+  context.path = path.win32;
+  context.process.platform = "win32";
+  context.__dirname = "C:\\한글 작업\\desktop";
+  context.process.resourcesPath = "C:\\app\\resources";
+  context.process.env.PATH = "C:\\other;C:\\installed";
+  const local = "C:\\한글 작업\\.venv\\Scripts\\freehand.exe";
+  const packaged = "C:\\app\\resources\\freehand\\freehand.exe";
+  const installed = "C:\\installed\\freehand.exe";
+  for (const name of [local, packaged, installed]) accessible.add(name);
+  assert.equal(cli(), local);
+  context.app.isPackaged = true;
+  assert.equal(cli(), packaged);
+  accessible.delete(packaged);
+  assert.equal(cli(), installed);
 
   let setShortcuts, remembered;
   const shortcuts = vm.createContext({ trusted: () => true, buildMenu() {},

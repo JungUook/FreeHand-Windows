@@ -395,7 +395,13 @@ class Stdio:
 
     def write(self) -> None:
         fd = sys.stdout.fileno()
-        os.set_blocking(fd, False)
+        if os.name == "nt":
+            import _winapi
+            import msvcrt
+            handle = msvcrt.get_osfhandle(fd)
+            _winapi.SetNamedPipeHandleState(handle, 1, None, None)  # PIPE_NOWAIT
+        else:
+            os.set_blocking(fd, False)
         try:
             while not self.stopped.is_set():
                 try:
@@ -409,7 +415,13 @@ class Stdio:
                     if time.monotonic() > deadline:
                         self.stopped.set()
                         break
-                    if select.select([], [fd], [], .1)[1]:
+                    if os.name == "nt":
+                        # A non-blocking byte pipe may accept only a prefix or return success with zero bytes.
+                        written, _ = _winapi.WriteFile(handle, data[:4096])
+                        data = data[written:]
+                        if not written:
+                            self.stopped.wait(.01)
+                    elif select.select([], [fd], [], .1)[1]:
                         try:
                             data = data[os.write(fd, data):]
                         except BlockingIOError:
@@ -432,8 +444,20 @@ def run(overrides: dict[str, Any] | None = None) -> int:
     signal.signal(signal.SIGTERM, stop)
     try:
         fd = sys.stdin.fileno()
+        if os.name == "nt":
+            import _winapi
+            import msvcrt
+            handle = msvcrt.get_osfhandle(fd)
         while not wire.stopped.is_set():
-            if not select.select([fd], [], [], .1)[0]:
+            if os.name == "nt":
+                try:
+                    available, _ = _winapi.PeekNamedPipe(handle, 0)
+                except BrokenPipeError:
+                    break
+                if not available:
+                    wire.stopped.wait(.02)
+                    continue
+            elif not select.select([fd], [], [], .1)[0]:
                 continue
             chunk = os.read(fd, 65536)
             if not chunk:

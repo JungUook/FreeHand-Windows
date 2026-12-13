@@ -53,8 +53,12 @@ them well: with weaker models, traditional harnesses still do better ([Results](
 
 ## Install
 
-Supported platforms: **macOS and Linux**. The CLI and web interface also run in Linux under WSL2.
-**Native Windows: coming soon.** Desktop builds target macOS (Apple Silicon and Intel) and Linux (x64);
+**This checkout includes a local Windows x64 port.** Install Git for Windows and uv, then run
+`.\install.ps1` in PowerShell. Add `-Desktop` to build the unsigned installer and ZIP with Node 22.12+.
+See [Windows setup in Korean](docs/windows.ko.md). The upstream install commands below target macOS and Linux.
+
+The CLI and web interface also run in Linux under WSL2.
+Upstream desktop builds target macOS (Apple Silicon and Intel) and Linux (x64);
 see [desktop/README.md](desktop/README.md) for build details.
 
 On macOS or Linux:

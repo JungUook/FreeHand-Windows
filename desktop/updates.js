@@ -30,6 +30,7 @@ function latestRelease(releases, current, channel) {
 function installerNames(version, platform, arch, packageType) {
   if (platform === "darwin" && arch === "arm64") return [`Freehand-${version}-arm64.dmg`];
   if (platform === "darwin" && arch === "x64") return [`Freehand-${version}.dmg`];
+  if (platform === "win32" && arch === "x64") return [`Freehand-${version}-windows-x64.exe`];
   if (platform === "linux" && arch === "x64") {
     if (packageType === "deb") return [`freehand-desktop_${version}_amd64.deb`];
     if (packageType === "rpm") return [`freehand-desktop-${version}.x86_64.rpm`];
@@ -133,6 +134,9 @@ function createUpdates({ currentVersion, channel, platform, arch, packageType, m
     if (ready) return install();
     const release = latestRelease(await releases(channel), currentVersion, channel);
     if (!release) return { message: `You're up to date on the ${channel} channel.` };
+    if (platform === "win32") {
+      return manual(release, "This Windows build is unsigned and requires a manual update.");
+    }
     if ((platform === "darwin" && !macSigned) || (platform === "linux" && !["AppImage", "deb"].includes(packageType))
       || !installerNames(release.tag_name.slice(1), platform, arch, packageType).length) {
       return manual(release, platform === "darwin"

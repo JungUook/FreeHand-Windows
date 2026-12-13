@@ -6,13 +6,11 @@ A separate process group per server lets cancellation stop HTTP requests as well
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import os
 import queue
 import re
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -23,6 +21,8 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from freehand import mcp, session
+from freehand.local_socket import LocalSocket
+from freehand.runtime import filelock as fcntl, shellenv
 
 MAX_BYTES = 16 * 1024 * 1024
 MARKER = ".state/acp-mcp.json"
@@ -167,7 +167,7 @@ class Slot:
             if proc:
                 # Killing the whole group also closes any browser/MCP descendants started by the server.
                 with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    shellenv.kill_group(proc)
                 proc.wait()
                 proc.stdin.close()
                 proc.stdout.close()
@@ -186,9 +186,9 @@ class Slot:
                     # a frozen desktop CLI has no -m: its entry point (desktop/bundle_entry.py) runs the worker
                     command = ([sys.executable, "__acp_mcp__"] if getattr(sys, "frozen", False)
                                else [sys.executable, "-m", "freehand.acp_mcp"])
-                    self.proc = subprocess.Popen(command,
+                    self.proc = shellenv.launch(command,
                                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                                 stderr=subprocess.DEVNULL, start_new_session=True)
+                                                 stderr=subprocess.DEVNULL)
                     proc, replies = self.proc, self.replies
                     proc.stdin.write((json.dumps({"name": self.name, "spec": self.spec}) + "\n").encode())
 
@@ -238,9 +238,9 @@ class Broker:
         self.sock: socket.socket | None = None
         try:
             old = binding(directory, reconnect=True) or {}
-            self.root = Path(tempfile.mkdtemp(prefix="freehand-acp-", dir="/tmp"))
+            self.root = Path(tempfile.mkdtemp(prefix="fh-", dir=None if os.name == "nt" else "/tmp"))
             self.path = self.root / "mcp.sock"
-            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock = LocalSocket()
             self.sock.bind(str(self.path))
             self.sock.listen(16)
             self.sock.settimeout(.1)

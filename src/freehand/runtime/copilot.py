@@ -6,7 +6,6 @@ import importlib.util
 import json
 import os
 import queue
-import signal
 import subprocess
 import sys
 import threading
@@ -14,9 +13,9 @@ import time
 from typing import Any, Callable
 
 try:
-    from . import auth
+    from . import auth, filelock, shellenv
 except ImportError:
-    import auth
+    import auth, filelock, shellenv
 
 IDLE_SECONDS = 60
 INSTALL = 'Install Copilot support with Python 3.11+: uv tool install --python 3.12 "freehand-ai[copilot]".'
@@ -50,7 +49,7 @@ def remember(status: dict[str, Any]) -> None:
     try:
         with temp.open("w", encoding="utf-8") as f:
             json.dump(data, f)
-        temp.replace(path)
+        filelock.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
 
@@ -98,10 +97,11 @@ class Bridge:
             if key.startswith("COPILOT_PROVIDER") or key in ("GITHUB_COPILOT_API_TOKEN", "COPILOT_API_URL"):
                 env.pop(key)
         python = env.get("FREEHAND_COPILOT_PYTHON") or sys.executable
+        bundled = os.name == "nt" and getattr(sys, "frozen", False) and not env.get("FREEHAND_COPILOT_PYTHON")
+        argv = [python, "__copilot__"] if bundled else [python, "-u", "-m", "freehand.copilot_bridge"]
         try:
-            proc = subprocess.Popen([python, "-u", "-m", "freehand.copilot_bridge"],
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                    text=True, encoding="utf-8", env=env, start_new_session=os.name != "nt")
+            proc = shellenv.launch(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   text=True, encoding="utf-8", env=env)
         except OSError:
             raise CopilotError("Could not start the Copilot SDK adapter. " + INSTALL) from None
         self.process = proc
@@ -187,10 +187,7 @@ class Bridge:
             return
         try:
             if proc.poll() is None:
-                if os.name == "nt":
-                    proc.kill()
-                else:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                shellenv.kill_group(proc)
             proc.wait(timeout=5)
         except (OSError, subprocess.TimeoutExpired):
             pass

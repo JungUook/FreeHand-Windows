@@ -31,6 +31,9 @@ from freehand.runtime import providers, wsclient
 def _find_chrome() -> str | None:
     candidates = [
         os.environ.get("FREEHAND_CHROME") or "",
+        *([str(Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Google/Chrome/Application/chrome.exe"),
+           str(Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)"))
+               / "Microsoft/Edge/Application/msedge.exe")] if os.name == "nt" else []),
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Chromium.app/Contents/MacOS/Chromium",
         shutil.which("google-chrome") or "",

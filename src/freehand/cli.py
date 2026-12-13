@@ -1032,8 +1032,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     else:
         row(None, "git", "not found (/undo snapshots disabled)")
     # 2. Shell
-    shell_bin = shutil.which("bash") or shutil.which("sh")
-    row(bool(shell_bin), "shell", shell_bin or "neither bash nor sh found on PATH")
+    from freehand.runtime import shellenv
+    shell_bin = shellenv.shell_path()
+    hint = "install Git for Windows" if os.name == "nt" else "no bash or sh on PATH"
+    row(bool(shell_bin), "shell", shell_bin or hint)
     # 3. Credentials & private file permissions
     cfg = session.new_config(Path.cwd(), interactive=True)
     prob = session.credentials_problem(cfg)
@@ -1042,7 +1044,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     home = auth.home()
     for fname in ("auth.json", "web.json"):
         fp = home / fname
-        if fp.exists():
+        if fp.exists() and os.name == "nt":
+            row(None, fname, "Windows ACLs apply (check with icacls)")
+        elif fp.exists():
             mode = stat.S_IMODE(fp.stat().st_mode)
             safe = (mode & 0o077) == 0
             row(safe, fname, f"mode {oct(mode)}" + ("" if safe else f" (too open; run `chmod 600 {fp}`)"))
@@ -1052,6 +1056,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     row(True, "proxy", ", ".join(proxies) if proxies else "none")
     editor = _os.environ.get("VISUAL") or _os.environ.get("EDITOR") or "unset"
     clip = ("osascript" if sys.platform == "darwin" else shutil.which("wl-paste") or shutil.which("xclip") or "none")
+    if os.name == "nt":
+        clip = "Windows Clipboard"
     row(True, "tools", f"editor={editor}, clipboard={clip}, node={'yes' if shutil.which('node') else 'no'}")
     # 5. Disk usage under ~/.freehand
     sizes = {name: _dir_bytes(home / name) for name in ("sessions", "trace", "snapshots", "trash", "web.log")}
@@ -1179,6 +1185,13 @@ def update_command(prefix: Path, package_file: Path) -> list[str] | None:
 
 def cmd_update(args: argparse.Namespace) -> int:
     import freehand
+    if os.name == "nt":
+        if getattr(sys, "frozen", False):
+            print("Install the new Windows build after closing Freehand and stopping its background server.")
+        else:
+            print(f"Local Windows port at {Path(freehand.__file__).resolve().parents[2]}. "
+                  "To reinstall this checkout, run .\\install.ps1 in PowerShell.")
+        return 0
     cmd = update_command(Path(sys.prefix), Path(freehand.__file__))
     if cmd is None:
         print(f"Freehand {__version__} runs from a source checkout at {Path(freehand.__file__).resolve().parents[2]}; "
@@ -1192,17 +1205,11 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    raw = sys.argv[1:] if argv is None else list(argv)
-    if sys.platform == "win32" and not any(a in ("-h", "--help", "--version") for a in raw):
-        print(
-            "Freehand does not run natively on Windows yet (it requires POSIX bash).\n"
-            "Run Freehand inside WSL2 instead:\n"
-            "  1. PowerShell: wsl --install\n"
-            "  2. Inside WSL2: "
-            "curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh",
-            file=sys.stderr,
-        )
-        return 2
+    if os.name == "nt":
+        # Redirected streams default to the ANSI code page. Web, ACP, JSON and Git Bash exchange UTF-8.
+        for stream in (sys.stdin, sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure") and not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(prog="freehand", description="An agent harness that leaves the decisions to the model. "
                                      "Run without a command for an interactive session in the current directory.")
     parser.add_argument("--version", action="version", version=f"freehand {__version__}")

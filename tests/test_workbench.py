@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import subprocess
+import sys
 import time
 from urllib.parse import quote
 
@@ -58,7 +59,8 @@ def test_state_survives_server_ports_and_merges_separate_drafts(client, tmp_path
         assert other.request("/api/workbench/state", token=False)[0] == 403
         assert other.request("/api/workbench/state", {"changes": {}}, headers={"Origin": "https://bad.test"})[0] == 403
         assert post(other, "state", changes={"not-a-preference": "x"})[0] == 400
-        assert (auth.home() / "workbench.sqlite3").stat().st_mode & 0o777 == 0o600
+        if sys.platform != "win32":
+            assert (auth.home() / "workbench.sqlite3").stat().st_mode & 0o777 == 0o600
     finally:
         other.close()
     assert post(client, "state", changes={"freehand.drafts": {"a": None}})[0] == 200
@@ -70,7 +72,11 @@ def test_explorer_independent_of_replies_and_symlink_boundaries(client, tmp_path
     cwd = client.hub.controller(sid).cwd
     (cwd / "notes").mkdir()
     (cwd / "notes" / "report.csv").write_text('name,value\n"A,B","<script>"\n', encoding="utf-8")
-    (cwd / "outside").symlink_to(tmp_path)
+    if sys.platform == "win32":
+        import _winapi
+        _winapi.CreateJunction(str(tmp_path), str(cwd / "outside"))
+    else:
+        (cwd / "outside").symlink_to(tmp_path)
     status, data = get(client, "files", sid)
     assert status == 200 and [f["name"] for f in data["items"]] == ["notes"]
     assert get(client, "files", sid, path="outside")[0] == 403
@@ -197,12 +203,19 @@ def test_terminal_interaction_interrupt_and_owner_isolation(client):
     def output():
         return get(client, "terminals", sid, id=tid)[1]["items"][0]["output"]
     wait_until(lambda: "term-ready" in output(), what="interactive terminal output")
-    assert post(client, "terminal", sid, action="resize", id=tid, rows=40, cols=110)[0] == 200
     post(client, "terminal", sid, action="input", id=tid, text="sleep 30\n")
     time.sleep(0.2)
     assert post(client, "terminal", sid, action="input", id=tid, text="\x03")[0] == 200
+    if sys.platform == "win32":
+        # The Windows console flushes queued input on Ctrl+C. Wait for the shell to accept input again.
+        wait_until(lambda: output().rfind("$ ") > output().rfind("sleep 30"), what="prompt after interrupt")
     post(client, "terminal", sid, action="input", id=tid, text="printf 'after-%s\\n' interrupt\n")
     wait_until(lambda: "after-interrupt" in output(), what="terminal interrupt")
+    assert post(client, "terminal", sid, action="resize", id=tid, rows=40, cols=110)[0] == 200
+    if sys.platform == "win32":
+        # ConPTY may ask for the new cursor position after a resize, as handled by web/terminal.js.
+        wait_until(lambda: "\x1b[6n" in output(), what="cursor query")
+        post(client, "terminal", sid, action="input", id=tid, text="\x1b[4;3R")
     assert post(client, "terminal", sid, action="close", id=tid)[0] == 200
     assert not get(client, "terminals", sid)[1]["items"]
     assert client.hub.controller(sid).agent.meta["model_calls"] == 0
@@ -326,6 +339,8 @@ def test_editor_argv_and_busy_folder_writes(client, monkeypatch):
     (c.cwd / "a space.py").write_text("pass\n")
     calls = []
     monkeypatch.setattr(workbench, "run", lambda cwd, args, timeout=20: calls.append(args) or "")
+    if sys.platform == "win32":
+        monkeypatch.setattr("freehand.windows_tools.open_editor", calls.append)
     assert post(client, "editor", sid, editor="code", path="a space.py", line=7)[0] == 200
     assert calls == [["code", "--goto", str(c.cwd / "a space.py") + ":7"]]
     assert post(client, "editor", sid, editor="arbitrary-executable")[0] == 400

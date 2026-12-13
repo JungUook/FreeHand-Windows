@@ -175,6 +175,9 @@ def endpoint(value: Any) -> str:
 
 def parse_mcp(command: str, pairs: str) -> tuple[list[str], dict[str, str]]:
     try:
+        # Keep existing shell quoting, but protect the separators in native drive paths from shlex.
+        if os.name == "nt" and re.search(r"[A-Za-z]:\\", command):
+            command = re.sub(r'\\(?!["\'])', r"\\\\", command)
         argv, entries = shlex.split(command), shlex.split(pairs)
     except ValueError as exc:
         raise WorkbenchError(f"Check the quotes: {exc}") from None
@@ -274,8 +277,8 @@ def validate_advanced(values: dict) -> None:
 
 def locked(path: Path) -> bool:
     try:
-        import fcntl
-        with (path / ".state" / "session.lock").open("r") as stream:
+        from freehand.runtime import filelock as fcntl
+        with fcntl.session_path(path).open("r") as stream:
             try:
                 fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 fcntl.flock(stream, fcntl.LOCK_UN)
@@ -430,11 +433,11 @@ class Workbench:
                     continue
                 try:
                     stat = path.stat()
-                    rows.append({"name": path.name, "path": str(path), "directory": path.is_dir(),
+                    rows.append({"name": path.name, "path": path.as_posix(), "directory": path.is_dir(),
                                  "bytes": stat.st_size, "modified": stat.st_mtime, "symlink": path.is_symlink()})
                 except OSError:
                     pass
-            return {"root": str(base), "folder": str(folder), "items": rows, "cut": len(rows) == 2000}
+            return {"root": base.as_posix(), "folder": folder.as_posix(), "items": rows, "cut": len(rows) == 2000}
         if action == "git":
             return git_status(cwd)
         if action == "git-commit":
@@ -444,7 +447,7 @@ class Workbench:
             return {"patch": patch[:400_000], "cut": len(patch) > 400_000}
         if action == "git-diff":
             root = git_root(cwd)
-            path = str(inside(root, data.get("path") or ".", exists=False).relative_to(root))
+            path = inside(root, data.get("path") or ".", exists=False).relative_to(root).as_posix()
             staged = data.get("staged") == "1"
             if data.get("untracked") == "1":
                 file = inside(root, path)
@@ -617,7 +620,10 @@ class Workbench:
                 raise WorkbenchError("Unknown terminal operation.")
             return {"ok": True}
         if action == "open-folder":
-            run(cwd, ["/usr/bin/open", str(cwd)] if sys.platform == "darwin" else ["xdg-open", str(cwd)])
+            if os.name == "nt":
+                os.startfile(str(cwd))
+            else:
+                run(cwd, ["/usr/bin/open", str(cwd)] if sys.platform == "darwin" else ["xdg-open", str(cwd)])
             return {"ok": True}
         if action == "editor":
             editor = data.get("editor") or "code"
@@ -627,13 +633,21 @@ class Workbench:
             args = [editor, str(target)]
             if target.is_file() and editor != "zed":
                 args = [editor, "--goto", f"{target}:{max(1, line)}"]
-            run(cwd, args)
+            if os.name == "nt":
+                from freehand.windows_tools import open_editor
+                try:
+                    open_editor(args)
+                except OSError:
+                    raise WorkbenchError(f"Could not start {editor}. Is it installed?", 409) from None
+            else:
+                run(cwd, args)
             return {"ok": True}
         if action in ("save-as", "promote"):
             self.idle_folder(cwd)
             source = inside(cwd, data.get("path") or ".")
             raw = data.get("destination")
-            require(isinstance(raw, str) and raw.startswith(("/", "~")), "Choose an absolute destination path.")
+            require(isinstance(raw, str) and Path(raw).expanduser().is_absolute(),
+                    "Choose an absolute destination path.")
             target = Path(raw).expanduser().resolve()
             require(not target.exists(),
               "The destination already exists. Choose a new name; nothing was overwritten.", 409)
@@ -671,7 +685,7 @@ class Workbench:
             operation = data.get("action")
             paths = data.get("paths") or []
             require(isinstance(paths, list) and all(isinstance(p, str) for p in paths), "Invalid paths.")
-            paths = [str(inside(root, p, exists=False).relative_to(root)) for p in paths]
+            paths = [inside(root, p, exists=False).relative_to(root).as_posix() for p in paths]
             ref = str(data.get("branch") or "")
             if operation in ("stage", "unstage", "discard"):
                 require(paths, "Select at least one file.")

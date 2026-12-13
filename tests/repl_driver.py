@@ -35,7 +35,9 @@ class Driver:
         wait_until(lambda: self.app.prompt is not None and self.app.prompt.app.is_running, what="the prompt")
 
     def _run(self):
-        self.rc = self.app.run()
+        from prompt_toolkit.application import create_app_session
+        with create_app_session(input=self.inp, output=DummyOutput()):
+            self.rc = self.app.run()
 
     @property
     def out(self):

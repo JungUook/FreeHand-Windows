@@ -17,14 +17,18 @@ from typing import Any
 
 class Terminal:
     def __init__(self, cwd: Path, owner: str) -> None:
-        if os.name != "posix":
-            raise ValueError("Integrated terminals currently require macOS or Linux.")
-        import fcntl
-        import termios
         self.id, self.owner, self.cwd, self.name = uuid.uuid4().hex, owner, str(cwd), ""
         self.lock = threading.Lock()
         self.output, self.offset = "", 0
         self.started = time.time()
+        if os.name == "nt":
+            from freehand.windows_terminal import Console
+            self.process = Console(cwd)
+            threading.Thread(target=self.process.read, args=(self._append,), daemon=True,
+                             name="freehand-terminal").start()
+            return
+        import fcntl
+        import termios
         self.fd, slave = os.openpty()
         try:
             os.set_blocking(self.fd, False)
@@ -53,16 +57,19 @@ class Terminal:
                     continue
                 if not data:
                     break
-                with self.lock:
-                    self.output += decoder.decode(data)
-                    cut = max(0, len(self.output) - 1_000_000)
-                    self.output = self.output[cut:]
-                    self.offset += cut
+                self._append(decoder.decode(data))
         except OSError:
             pass
         finally:
             self.process.wait()
             os.close(self.fd)
+
+    def _append(self, text: str) -> None:
+        with self.lock:
+            self.output += text
+            cut = max(0, len(self.output) - 1_000_000)
+            self.output = self.output[cut:]
+            self.offset += cut
 
     def read(self, after: int = 0) -> dict[str, Any]:
         with self.lock:
@@ -76,6 +83,9 @@ class Terminal:
         data = text.encode()
         if len(data) > 65536:
             raise ValueError("Terminal input is limited to 64 KB.")
+        if os.name == "nt":
+            self.process.write(text)
+            return
         deadline = time.monotonic() + 2
         while data:
             if time.monotonic() >= deadline:
@@ -88,6 +98,9 @@ class Terminal:
                 raise ValueError("This terminal has closed.") from None
 
     def resize(self, rows: int, cols: int) -> None:
+        if os.name == "nt":
+            self.process.resize(max(2, min(rows, 200)), max(10, min(cols, 500)))
+            return
         import fcntl
         import termios
         if self.process.poll() is None:
@@ -96,6 +109,9 @@ class Terminal:
             os.killpg(self.process.pid, signal.SIGWINCH)
 
     def close(self) -> None:
+        if os.name == "nt":
+            self.process.close()
+            return
         if self.process.poll() is not None:
             return
         try:

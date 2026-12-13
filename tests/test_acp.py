@@ -167,13 +167,15 @@ def test_cancel_running_command_and_continue(peers, tmp_path):
                                  for c in m.get("params", {}).get("update", {}).get("content", [])
                                  if isinstance(c, dict)))
         pid = int((tmp_path / "command.pid").read_text())
-        os.kill(pid, 0)
+        if os.name != "nt":  # Windows os.kill(pid, 0) terminates, and MSYS PIDs are not Win32 PIDs.
+            os.kill(pid, 0)
         busy = peer.response(peer.prompt(sid, "must not steer"))
         assert "error" in busy
         peer.send("session/cancel", {"sessionId": sid}, notification=True)
         assert peer.response(rid)["result"] == {"stopReason": "cancelled"}
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
+        if os.name != "nt":
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
         assert not (tmp_path / "should-not-exist").exists()
         assert peer.response(peer.prompt(sid, "continue"))["result"]["stopReason"] == "end_turn"
     finally:
@@ -350,7 +352,8 @@ def test_eof_during_a_command_stops_it(peers, tmp_path):
 def test_two_prompts_run_concurrently_with_distinct_cwds_and_mcp(peers, tmp_path):
     from test_acp_mcp import http_server
     barrier = threading.Barrier(2)
-    command = session.own_command() + ' mcp call host echo "{}"; pwd > cwd.txt'
+    pwd = "cygpath -w \"$PWD\"" if os.name == "nt" else "pwd"
+    command = session.own_command() + f' mcp call host echo "{{}}"; {pwd} > cwd.txt'
 
     def first(_):
         barrier.wait(4)
@@ -449,7 +452,7 @@ def test_a_client_that_does_not_read_stdout_cannot_hold_the_agent_open():
 
 
 def test_a_prompt_another_process_took_first_is_reported_as_not_sent(tmp_path):
-    import fcntl
+    from freehand.runtime import filelock as fcntl
     from freehand import acp, control
     srv = FakeResponses([[say("sent the second time")]])
     configure(srv)
@@ -473,7 +476,7 @@ def test_a_prompt_another_process_took_first_is_reported_as_not_sent(tmp_path):
         def taken_first(*args):
             # another Freehand process takes the session after send() found it free and before the turn locks it
             ctl.work = work
-            with open(ctl.dir / ".state" / "session.lock", "a+") as elsewhere:
+            with open(fcntl.session_path(ctl.dir), "a+") as elsewhere:
                 fcntl.flock(elsewhere, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 work(*args)
 

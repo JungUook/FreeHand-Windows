@@ -358,10 +358,23 @@ def test_the_web_command_prints_its_address_as_json_and_stops_on_an_interrupt(tm
     import signal
     import subprocess
     import sys
-    proc = subprocess.Popen([sys.executable, "-m", "freehand", "web", "--json"], cwd=tmp_path, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, env={**os.environ})
+    argv = [sys.executable, "-m", "freehand", "web", "--json"]
+    if os.name == "nt":
+        # SIGINT cannot be sent via Popen on Windows. Give this process its own terminal for Ctrl+C.
+        from winpty import PtyProcess
+        proc = PtyProcess.spawn(argv, cwd=str(tmp_path), dimensions=(24, 240))
+        proc.fileobj.settimeout(20)
+    else:
+        proc = subprocess.Popen(argv, cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        started = json.loads(proc.stdout.readline())
+        if os.name == "nt":
+            output = ""
+            while "}" not in output:
+                output += proc.read(4096)
+            started = json.loads(output[output.index("{"):output.index("}") + 1])
+            output = ""
+        else:
+            started = json.loads(proc.stdout.readline())
         assert started["url"].startswith("http://127.0.0.1:") and "?token=" in started["url"]
         opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
         with opener.open(started["url"], timeout=20) as page:
@@ -376,10 +389,17 @@ def test_the_web_command_prints_its_address_as_json_and_stops_on_an_interrupt(tm
                                          headers={"Authorization": f"Bearer {token}"})
         with urllib.request.urlopen(request, timeout=20) as resp:
             assert json.loads(resp.read())["cwd"] == str(tmp_path.resolve())
-        proc.send_signal(signal.SIGINT)
-        assert proc.wait(20) == 0
+        if os.name == "nt":
+            proc.sendintr()
+            wait_until(lambda: not proc.isalive(), what="Ctrl+C to stop the web server")
+            assert proc.wait() == 0
+        else:
+            proc.send_signal(signal.SIGINT)
+            assert proc.wait(20) == 0
     finally:
-        if proc.poll() is None:
+        if os.name == "nt":
+            proc.close(force=True)
+        elif proc.poll() is None:
             proc.kill()
 
 
@@ -742,7 +762,8 @@ def test_shift_enter_in_a_list_starts_the_next_item(tmp_path):
              ("plain text", None), ("1. ab", 4), ("1. ab", 1)]
     script = fn + "\nconst cases = " + json.dumps(cases) + ";\nconsole.log(JSON.stringify(cases.map(([t, at]) => " \
         "continueList(t, at === null ? t.length : at))));"
-    out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+    result = subprocess.run(["node", "-"], input=script, capture_output=True, encoding="utf-8", check=True)
+    out = json.loads(result.stdout)
     assert out == [{"text": "1. buy milk\n2. ", "at": 15},
                    {"text": "note\n  9) nine\n  10) ", "at": 21},
                    {"text": "1. a\n", "at": 5},                       # an empty item ends the list
@@ -922,7 +943,7 @@ def test_markdown_shows_a_local_image_and_leaves_one_on_the_web_a_link(tmp_path)
         pytest.skip("node is not installed")
     md = (P(server.__file__).parent / "web" / "md.js").read_text(encoding="utf-8")
     script = md + "\nconsole.log(markdown('Here: ![the chart](out/chart.png) and ![x](https://example.com/a.png)'));"
-    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
+    out = subprocess.run(["node", "-"], input=script, capture_output=True, encoding="utf-8", check=True).stdout
     assert '<img class="md-img" alt="the chart" data-path="out/chart.png">' in out
     # the picture on the web is not fetched; the link carries only its site's icon
     web = out.split(" and ")[1]

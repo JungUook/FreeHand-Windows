@@ -515,6 +515,12 @@ def _abort_socket(sock: Any) -> None:
     if sock is None:
         return
     try:
+        if os.name == "nt" and isinstance(sock, socket.socket):
+            # Winsock shutdown alone leaves select blocked. makefile() defers close until the reader returns.
+            handle = sock.detach()
+            if handle != -1:
+                socket.close(handle)
+            return
         sock.shutdown(socket.SHUT_RDWR)
     except OSError:
         try:

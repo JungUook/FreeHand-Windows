@@ -18,7 +18,8 @@ const DEVELOPMENT = !app.isPackaged || Boolean(require("./package.json").freehan
 const SMOKE = process.env.FREEHAND_DESKTOP_SMOKE === "1";   // load the page, report, quit: for checking a build
 const recovery = require("./recovery");
 const { createNotices } = require("./notice");
-const INSTALL = "curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh";
+const INSTALL = process.platform === "win32" ? "From the checkout in PowerShell, run .\\install.ps1"
+  : "curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh";
 let win = null;
 let unseenTurns = 0;
 let serviceBin = null, restarting = null, serviceStale = false;
@@ -34,14 +35,15 @@ function findFreehand() {
       process.platform === "win32" ? "freehand.exe" : "freehand");
     try { fs.accessSync(local, fs.constants.X_OK); return local; } catch { /* use the installed CLI */ }
   }
-  const bundled = path.join(process.resourcesPath || __dirname, "freehand", "freehand");
+  const executable = process.platform === "win32" ? "freehand.exe" : "freehand";
+  const bundled = path.join(process.resourcesPath || __dirname, "freehand", executable);
   try { fs.accessSync(bundled, fs.constants.X_OK); return bundled; } catch { /* development checkout */ }
   const chosen = readState().cli;
   if (chosen) { try { fs.accessSync(chosen, fs.constants.X_OK); return chosen; } catch { /* moved */ } }
   const dirs = [...(process.env.PATH || "").split(path.delimiter), path.join(os.homedir(), ".local", "bin"),
                 "/opt/homebrew/bin", "/usr/local/bin"];
   for (const dir of dirs) {
-    const candidate = path.join(dir, "freehand");
+    const candidate = path.join(dir, executable);
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
       return candidate;
@@ -91,13 +93,14 @@ const rememberFolder = (folder) => { if (folder === null || isFolder(folder)) re
 function startServer(bin) {
   return new Promise((resolve, reject) => {
     let out = "", err = "";
-    const run = spawn(bin, ["web", "--background"], { cwd: lastFolder(), stdio: ["ignore", "pipe", "pipe"] });
+    const run = spawn(bin, ["web", "--background"], { cwd: lastFolder(), windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"] });
     const timer = setTimeout(() => { run.kill();
       reject(new Error("Local service startup timed out (45 seconds).")); }, 45000);
     run.on("error", (error) => { clearTimeout(timer); reject(error); });
     run.stdout.on("data", (chunk) => { out += chunk; });
     run.stderr.on("data", (chunk) => { err = (err + chunk).slice(-4000); });
-    run.on("exit", (code) => {
+    run.on("close", (code) => {
       clearTimeout(timer);
       try {
         const server = JSON.parse(out.split("\n")[0]);
@@ -258,6 +261,9 @@ function createWindow(url) {
         "ready: typeof view !== 'undefined' && Boolean(view.overview), " +
         "signedIn: !location.search.includes('token=')})");
       if (process.env.FREEHAND_DESKTOP_SHOT) {        // a picture of the window, for looking at a build
+        await win.webContents.executeJavaScript("new Promise(resolve => { const started = Date.now(); " +
+          "const check = () => !document.getElementById('splash') || Date.now() - started > 6000 " +
+          "? requestAnimationFrame(() => requestAnimationFrame(resolve)) : setTimeout(check, 80); check(); })");
         fs.writeFileSync(process.env.FREEHAND_DESKTOP_SHOT, (await win.webContents.capturePage()).toPNG());
       }
       console.log(JSON.stringify(report));
@@ -403,6 +409,7 @@ async function launchWithRecovery() {
         return;
       } catch (failure) { error = failure.message; }
     } else error = "The bundled CLI is missing. Reinstall Freehand, or choose an existing CLI for development.";
+    if (SMOKE) { console.error("Local service startup failed in smoke test."); app.exit(1); return; }
     const answer = await dialog.showMessageBox({ type: "error", title: "Freehand recovery",
       message: "The local service could not start",
       detail: error + "\n\nConversations and credentials were not removed.",

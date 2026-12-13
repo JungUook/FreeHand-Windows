@@ -12,5 +12,6 @@ try {
   recovery.ack(file, { "freehand.drafts": { a: "latest" } });
   assert.deepEqual(recovery.read(file), {});
   assert.throws(() => recovery.save(file, { credentials: "forbidden" }));
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  // Windows grants access via the profile directory ACL. Mode bits only report the read-only attribute.
+  if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o777, 0o600);
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

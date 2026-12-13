@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from freehand import __version__
+from freehand.local_socket import LocalSocket
 from freehand.runtime import auth
 
 PROTOCOL = "2025-06-18"
@@ -74,9 +75,13 @@ class Stdio:
         value = str if spec.get("_literal") else expand
         env = {**os.environ, **{str(k): value(v) for k, v in (spec.get("env") or {}).items()}}
         argv = [str(spec["command"]), *map(str, spec.get("args") or [])]
+        if os.name == "nt":
+            from freehand.windows_tools import server_command
+            argv = server_command(argv)
         try:
             self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                         env=env, cwd=spec.get("cwd") or None)
+                                         env=env, cwd=spec.get("cwd") or None,
+                                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError as exc:
             raise McpError(f"could not start `{' '.join(argv)}` ({exc.strerror or exc})") from None
         self.inbox: queue.Queue[Any] = queue.Queue()
@@ -288,6 +293,9 @@ def _socket_path(name: str, spec: dict[str, Any]) -> Path:
     short = re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:20]
     path = root / f"{short}-{sig}.sock"
     if len(os.fsencode(path)) > 96:
+        if os.name == "nt":
+            key = hashlib.sha256(os.fsencode(path)).hexdigest()[:24]
+            return Path(tempfile.gettempdir()) / f"fh-{key}.sock"
         path = Path(tempfile.gettempdir()) / f"fh-mcp-{os.getuid() if hasattr(os, 'getuid') else 0}-{sig}.sock"
     return path
 
@@ -297,7 +305,7 @@ def _sock_call(sock_path: Path, payload: dict[str, Any], timeout: float) -> dict
         raise McpError("timeout must be a positive finite number")
     body = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
     buf = bytearray()
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    with LocalSocket() as s:
         s.settimeout(timeout)
         try:
             s.connect(str(sock_path))
@@ -343,17 +351,16 @@ def _unlink_socket(path: Path, ident: tuple[int, int] | None) -> None:
 
 def serve_daemon(name: str, spec: dict[str, Any], idle_s: float = DAEMON_IDLE_S) -> int:
     """Keep one stdio MCP server alive behind a 0600 Unix domain socket until idle for *idle_s* seconds."""
-    if not hasattr(socket, "AF_UNIX"):
-        return 1
     sock_path = _socket_path(name, spec)
     sock_path.unlink(missing_ok=True)
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv = LocalSocket()
     sock_id: tuple[int, int] | None = None
     old_umask = os.umask(0o177)
     try:
         srv.bind(str(sock_path))
         sock_id = _socket_id(sock_path)
-        os.chmod(sock_path, 0o600)
+        if os.name != "nt":
+            os.chmod(sock_path, 0o600)
     finally:
         os.umask(old_umask)
     srv.listen(16)
@@ -446,7 +453,7 @@ class PersistentClient:
         prefix = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, "-m", "freehand"]
         subprocess.Popen([*prefix, "mcp", "_daemon", self.name],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True)
+                         start_new_session=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         deadline = time.time() + min(15.0, self.timeout)
         while time.time() < deadline:
             if self.sock.exists():
@@ -474,11 +481,11 @@ class PersistentClient:
 
 
 def open_client(name: str, spec: dict[str, Any], timeout: float = TIMEOUT_S) -> Any:
-    """Use PersistentClient when *spec* opts into persistent stdio mode on a POSIX host, else a fresh Client."""
+    """Use PersistentClient when *spec* opts into persistent stdio mode, else a fresh Client."""
     if "_acp_socket" in spec:
         from freehand.acp_mcp import Remote
         return Remote(name, spec, timeout)
-    if spec.get("persistent") and not spec.get("url") and hasattr(socket, "AF_UNIX"):
+    if spec.get("persistent") and not spec.get("url"):
         return PersistentClient(name, spec, timeout=timeout)
     return Client(name, spec, timeout=timeout)
 
