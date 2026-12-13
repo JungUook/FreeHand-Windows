@@ -229,7 +229,9 @@ def linked_file_action(path: Path, action: str, *, browser_url: str = "", editor
             os.startfile(target)
             return
         if sys.platform == "win32" and action == "reveal":
-            subprocess.Popen(args, creationflags=subprocess.CREATE_NO_WINDOW)
+            explorer = args[0]
+            subprocess.Popen(f'"{explorer}" /select,"{path}"', executable=explorer,
+                             creationflags=subprocess.CREATE_NO_WINDOW)
             return
         if sys.platform == "win32" and action == "editor":
             from freehand.windows_tools import open_editor
@@ -546,7 +548,7 @@ class Hub:
         from freehand import connections
         s = session.load_settings()
         user = session.user_file()
-        return {"credentials": self.credentials(),
+        return {"credentials": self.credentials(), "home_warning": auth.home_warning(auth.home()),
                 "signin": {k: self.signin.get(k) for k in ("url", "error", "done", "code", "service")},
                 "provider": s.get("provider") or providers.RESPONSES,
                 "model": session.new_config(cwd or self.cwd, interactive=True).get("model"),
@@ -895,7 +897,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json(exc.payload, exc.status)
         except (ControlError, session.SettingsError) as exc:
             self.json({"error": str(exc), "code": "refused", "detail": getattr(exc, "detail", "")}, 409)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
         except Exception as exc:  # noqa: BLE001
             self.json(unexpected(exc), 500)
@@ -1139,8 +1141,8 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["api", "shutdown"]:             # a background server being replaced by a newer build
             if hub.on_shutdown is None:
                 raise ApiError(404, "Not found.")
-            if hub.busy():
-                raise ApiError(409, "Something is running here.")
+            if hub.busy() or hub.workbench.terminals_running():
+                raise ApiError(409, "Finish running tasks and close integrated terminals first.")
             hub.on_shutdown()
             return {"ok": True}
         if parts == ["api", "trust"]:
@@ -1282,7 +1284,7 @@ class Handler(BaseHTTPRequestHandler):
 def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
     hub = Hub(cwd)
     handler = type("FreehandHandler", (Handler,), {"hub": hub})
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    httpd = auth.LocalServer(("127.0.0.1", port), handler)
     httpd.daemon_threads = True
     close = httpd.server_close
 

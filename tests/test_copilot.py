@@ -5,7 +5,6 @@ import asyncio
 import copy
 import json
 from pathlib import Path
-import subprocess
 import sys
 from types import SimpleNamespace as NS
 
@@ -302,12 +301,12 @@ def test_copilot_transcripts_convert_to_other_providers():
 
 
 def fake_process(monkeypatch, script):
-    real = subprocess.Popen
+    real = copilot.shellenv.launch
     seen = []
     def start(args, **kwargs):
         seen.append(kwargs["env"])
         return real([sys.executable, "-u", "-c", script], **kwargs)
-    monkeypatch.setattr(copilot.subprocess, "Popen", start)
+    monkeypatch.setattr(copilot.shellenv, "launch", start)
     return seen
 
 

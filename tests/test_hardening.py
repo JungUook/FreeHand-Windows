@@ -432,13 +432,30 @@ def test_an_interrupted_save_leaves_the_previous_session_files(kind, tmp_path, i
         real_write(self, data[: len(data) // 2], *args, **kwargs)
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(Path, "write_text", cut_off)
+    if os.name == "nt":
+        import contextlib
+        from types import SimpleNamespace
+        real_fdopen = os.fdopen
+
+        @contextlib.contextmanager
+        def interrupted(fd, *args, **kwargs):
+            with real_fdopen(fd, *args, **kwargs) as stream:
+                def partial(data):
+                    stream.write(data[:len(data) // 2])
+                    raise KeyboardInterrupt
+                yield SimpleNamespace(write=partial)
+        monkeypatch.setattr(os, "fdopen", interrupted)
+    else:
+        monkeypatch.setattr(Path, "write_text", cut_off)
     with pytest.raises(KeyboardInterrupt):
         if kind == "title":
             session.set_title(c.dir, "After")
         else:
             c.save_messages([{"text": "first"}, {"text": "second"}])
-    monkeypatch.setattr(Path, "write_text", real_write)
+    if os.name == "nt":
+        monkeypatch.setattr(os, "fdopen", real_fdopen)
+    else:
+        monkeypatch.setattr(Path, "write_text", real_write)
     assert session.info(c.dir).get("title") == "Before"
     assert c.messages() == [{"text": "first"}]
 

@@ -1,6 +1,7 @@
 """Advisory locks on dedicated lock files, including the read-only session probes."""
 from __future__ import annotations
 
+import contextlib
 import os
 import time
 from pathlib import Path
@@ -50,10 +51,8 @@ else:
             file._freehand_lock = requested
 
 
-def private_output(path: Path) -> int:
-    """A fresh staging file with no inherited grants, even in an existing shared directory."""
-    if os.name != "nt":
-        return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+@contextlib.contextmanager
+def _security_attributes(flags: str):
 
     class SecurityAttributes(ctypes.Structure):
         _fields_ = [("size", wintypes.DWORD), ("descriptor", wintypes.LPVOID), ("inherit", wintypes.BOOL)]
@@ -61,22 +60,99 @@ def private_output(path: Path) -> int:
     security = ctypes.WinDLL("advapi32", use_last_error=True)
     descriptor = wintypes.LPVOID()
     # Protected DACL, full control for OWNER RIGHTS, SYSTEM and local administrators.
-    acl = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)"
+    acl = "D:P" + "".join(f"(A;{flags};FA;;;{sid})" for sid in ("OW", "SY", "BA"))
     if not security.ConvertStringSecurityDescriptorToSecurityDescriptorW(acl, 1, ctypes.byref(descriptor), None):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
         attrs = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False)
-        kernel.CreateFileW.restype = wintypes.HANDLE
-        handle = kernel.CreateFileW(str(path), 0x40000000, 0, ctypes.byref(attrs), 1, 0x80, None)
-        if handle == wintypes.HANDLE(-1).value:
-            raise ctypes.WinError(ctypes.get_last_error())
+        yield ctypes.byref(attrs)
     finally:
         kernel.LocalFree(descriptor)
+
+
+def private_directory(path: Path, *, exist_ok: bool = True) -> None:
+    """Create with a protected, inheritable ACL, without touching existing directories."""
+    if os.name != "nt":
+        path.mkdir(parents=True, mode=0o700, exist_ok=exist_ok)
+        return
+    if not path.parent.is_dir() and path.parent != path:
+        private_directory(path.parent)
+    with _security_attributes("OICI") as attrs:
+        if not kernel.CreateDirectoryW(str(path), attrs):
+            error = ctypes.get_last_error()
+            if error != 183 or not exist_ok or not path.is_dir():
+                raise ctypes.WinError(error)
+
+
+def private_output(path: Path) -> int:
+    """A fresh staging file with no inherited grants, even in an existing shared directory."""
+    if os.name != "nt":
+        return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with _security_attributes("") as attrs:
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        handle = kernel.CreateFileW(str(path), 0x40000000, 0, attrs, 1, 0x80, None)
+        if handle == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
     try:
         return msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
     except BaseException:
         kernel.CloseHandle(wintypes.HANDLE(handle))
         raise
+
+
+def private_access(path: Path, *, writes_only: bool = False) -> bool | None:
+    """Check the owner and allowed SIDs. Unrecognized grants or unavailable ACLs cannot establish trust."""
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    ref, pointer = ctypes.byref, wintypes.LPVOID
+
+    def sid_string(sid):
+        value = wintypes.LPWSTR()
+        if not security.ConvertSidToStringSidW(sid, ref(value)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return value.value
+        finally:
+            kernel.LocalFree(value)
+
+    owner, acl, descriptor = pointer(), pointer(), pointer()
+    if security.GetNamedSecurityInfoW(str(path), 1, 5, ref(owner), None, ref(acl), None, ref(descriptor)):
+        return None
+    try:
+        if not acl or not owner:
+            return False
+        token = wintypes.HANDLE()
+        if not security.OpenProcessToken(wintypes.HANDLE(-1), 8, ref(token)):
+            return None
+        try:
+            info = ctypes.create_string_buffer(256)
+            if not security.GetTokenInformation(token, 1, info, len(info), ref(wintypes.DWORD())):
+                return None
+            allowed = {"S-1-5-18", "S-1-5-32-544", sid_string(pointer.from_buffer(info))}
+        finally:
+            kernel.CloseHandle(token)
+        if sid_string(owner) not in allowed:
+            return False
+        allowed.add("S-1-3-4")  # OWNER RIGHTS
+        count = wintypes.WORD.from_address(acl.value + 4).value
+        for index in range(count):
+            ace = pointer()
+            if not security.GetAce(acl, index, ref(ace)):
+                return None
+            kind = ctypes.c_ubyte.from_address(ace.value).value
+            if kind == 1:  # ACCESS_DENIED_ACE
+                continue
+            if kind != 0:  # Only ordinary ACCESS_ALLOWED_ACE has a SID at offset 8.
+                return None
+            mask = wintypes.DWORD.from_address(ace.value + 4).value
+            if writes_only and not mask & 0x500D0156:  # generic write/all, delete, ACL, data, attributes, children
+                continue
+            if sid_string(pointer(ace.value + 8)) not in allowed:
+                return False
+        return bool(count)
+    except OSError:
+        return None
+    finally:
+        kernel.LocalFree(descriptor)
 
 
 def read_text(path: Path) -> str:
@@ -117,10 +193,9 @@ def session_path(directory: Path) -> Path:
     # Keep the lock when a session moves to Trash and do not recreate a missing session to probe it.
     if os.name == "nt" and directory.parent.name == "sessions":
         locks = directory.parent.parent / "locks"
-        locks.mkdir(exist_ok=True, mode=0o700)
         return locks / (directory.name + ".lock")
     return directory / ".state" / "session.lock"
 
 
-__all__ = ["private_output", "read_text", "replace", "session_path",
+__all__ = ["private_access", "private_directory", "private_output", "read_text", "replace", "session_path",
            "LOCK_EX", "LOCK_NB", "LOCK_SH", "LOCK_UN", "flock"]

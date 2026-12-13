@@ -73,6 +73,27 @@ def ping(state: dict[str, Any]) -> dict[str, Any] | None:
         return None
 
 
+def stop() -> bool:
+    """Ask the registered server to exit and wait for it to release its state file."""
+    state = read_state()
+    if not state or ping(state) is None:
+        return False
+    try:
+        _call(state, "/api/shutdown", {})
+    except urllib.error.HTTPError as exc:
+        if exc.code == 409:
+            raise RuntimeError("Finish running tasks and close integrated terminals before stopping.") from exc
+        raise
+    except (http.client.IncompleteRead, http.client.RemoteDisconnected):
+        pass  # A server exiting before the reply completed still has to remove its state file.
+    deadline = time.monotonic() + 15
+    while read_state() == state:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Timed out waiting for the background server to stop.")
+        time.sleep(.1)
+    return True
+
+
 def ensure(cwd: Path) -> dict[str, Any]:
     """The address of a background server of this build, started when there is none. {"url", "version", "reused",
     "stale"}: stale when an older build is kept because something is running in it."""
@@ -108,7 +129,10 @@ def ensure(cwd: Path) -> dict[str, Any]:
     log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(log_fd, "ab") as log:
         prefix = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, "-m", "freehand"]
-        subprocess.Popen([*prefix, "web", "--daemon"], cwd=str(cwd), stdin=subprocess.DEVNULL,
+        args = [*prefix, "web", "--daemon"]
+        if os.name == "nt":
+            args.extend(["--cwd", str(cwd.resolve())])
+        subprocess.Popen(args, cwd=str(auth.home() if os.name == "nt" else cwd), stdin=subprocess.DEVNULL,
                          stdout=log, stderr=log, start_new_session=True,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     end = time.time() + START_TIMEOUT_S

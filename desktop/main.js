@@ -18,7 +18,8 @@ const DEVELOPMENT = !app.isPackaged || Boolean(require("./package.json").freehan
 const SMOKE = process.env.FREEHAND_DESKTOP_SMOKE === "1";   // load the page, report, quit: for checking a build
 const recovery = require("./recovery");
 const { createNotices } = require("./notice");
-const INSTALL = process.platform === "win32" ? "From the checkout in PowerShell, run .\\install.ps1"
+const INSTALL = process.platform === "win32"
+  ? "From the checkout run powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\\install.ps1"
   : "curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh";
 let win = null;
 let unseenTurns = 0;
@@ -96,7 +97,9 @@ const rememberFolder = (folder) => { if (folder === null || isFolder(folder)) re
 function startServer(bin) {
   return new Promise((resolve, reject) => {
     let out = "", err = "";
-    const run = spawn(bin, ["web", "--background"], { cwd: lastFolder(), windowsHide: true,
+    const windows = process.platform === "win32";
+    const args = ["web", "--background", ...(windows ? ["--cwd", lastFolder()] : [])];
+    const run = spawn(bin, args, { cwd: windows ? os.homedir() : lastFolder(), windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"] });
     const timer = setTimeout(() => { run.kill();
       reject(new Error("Local service startup timed out (45 seconds).")); }, 45000);
@@ -181,6 +184,7 @@ function buildMenu() {
       { label: "Open Folder…", accelerator: "CmdOrCtrl+O",
         click: async () => { const folder = await pickFolder(); if (folder) tell("folder", folder); } },
       { label: "Go Anywhere…", accelerator: accelerator("switcher", "Mod+K"), click: () => tell("find") },
+      ...(process.platform === "win32" ? [{ label: "Stop Local Service and Quit", click: stopAndQuit }] : []),
       ...(mac ? [] : [{ type: "separator" }, settings, { type: "separator" }, { role: "quit" }]),
     ] },
     { label: "Edit", submenu: [
@@ -329,9 +333,26 @@ ipcMain.on("attention", (event) => {                 // a turn ended while the p
   if (app.dock) app.dock.setBadge(String(unseenTurns)); else win.flashFrame(true);
 });
 
-// A check of a build is an app of its own: with the app's folder it would find the open app's lock and quit at once,
-// reporting nothing, as if it had passed (and bring the open app's window forward).
-if (SMOKE) app.setPath("userData", fs.mkdtempSync(path.join(os.tmpdir(), "freehand-smoke-")));
+if (process.platform === "win32" && !DEVELOPMENT) app.setAppUserModelId("local.freehand.windows");
+if (SMOKE) {
+  // Set an isolated profile before requesting the instance lock, even when no Windows profile is registered.
+  process.once("uncaughtException", () => { console.error("Desktop smoke test failed."); app.exit(1); });
+  app.setPath("userData", fs.mkdtempSync(path.join(os.tmpdir(), "freehand-smoke-")));
+} else if (process.platform === "win32" && !DEVELOPMENT) {
+  // Electron's appData lookup can throw for redirected profiles. Keep drafts from the previous local build.
+  const roaming = process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming");
+  if (path.isAbsolute(roaming)) {
+    const previous = path.join(roaming, "Freehand");
+    const profile = fs.existsSync(previous) ? previous : path.join(roaming, "Freehand Local");
+    try {
+      fs.mkdirSync(profile, { recursive: true });
+      app.setPath("userData", profile);
+    } catch {
+      dialog.showErrorBox("Freehand Local", "Cannot open the Windows profile folder. Check APPDATA permissions.");
+      app.exit(1);
+    }
+  }
+}
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
@@ -369,6 +390,18 @@ async function replayRecovery() {
     recovery.ack(recoveryPath(), changes);
   }
 }
+async function stopAndQuit() {
+  if (restarting || !address) return;
+  try {
+    if (win) await win.webContents.executeJavaScript("keepDraft(); saveDrafts(); window.freehandStorage?.flush()");
+    await callService("/api/shutdown", {});
+    address = null;
+    app.quit();
+  } catch (error) {
+    dialog.showErrorBox("Could not stop the local service", error.message);
+  }
+}
+
 async function restartService(stop = true, bin = serviceBin) {
   if (restarting) return restarting;
   restarting = (async () => {
@@ -408,7 +441,7 @@ async function launchWithRecovery() {
         await replayRecovery();
         createWindow(address + (readState().session || ""));
         keepServer(serviceBin);
-        if (!DEVELOPMENT && !SMOKE) setTimeout(() => checkUpdates(), 15000);
+        if (!DEVELOPMENT && !SMOKE && process.platform !== "win32") setTimeout(() => checkUpdates(), 15000);
         return;
       } catch (failure) { error = failure.message; }
     } else error = "The bundled CLI is missing. Reinstall Freehand, or choose an existing CLI for development.";

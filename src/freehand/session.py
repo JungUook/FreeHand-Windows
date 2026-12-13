@@ -158,7 +158,7 @@ def read_settings() -> dict[str, Any]:
     that nothing goes on as if the settings were the defaults (and nothing writes over what is in the file)."""
     path = settings_path()
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         return {}
     except (OSError, UnicodeDecodeError) as exc:
@@ -183,7 +183,13 @@ def load_settings() -> dict[str, Any]:
     """The settings, or {} when the file cannot be used: the command line refuses to start with such a file
     (cli.main), so this only happens when it breaks while a session is open."""
     try:
-        return read_settings()
+        data = read_settings()
+        if os.name == "nt" and any(k in data for k in ("hooks", "projects", "mcp_servers")):
+            path = settings_path()
+            if not all(fcntl.private_access(p, writes_only=True) for p in (path.parent, path)):
+                for key in ("hooks", "projects", "mcp_servers"):
+                    data.pop(key, None)
+        return data
     except SettingsError:
         return {}
 
@@ -224,7 +230,12 @@ def _settings_lock() -> Iterator[None]:
 def _atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
-    tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    text = json.dumps(data, indent=1, ensure_ascii=False) + "\n"
+    if os.name == "nt":
+        with os.fdopen(fcntl.private_output(tmp), "wb") as stream:
+            stream.write(text.encode("utf-8"))
+    else:
+        tmp.write_text(text, encoding="utf-8")
     fcntl.replace(tmp, path)
 
 
@@ -410,7 +421,7 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
 
 def models_cache() -> dict[str, Any]:
     try:
-        data = json.loads((auth.home() / "models.json").read_text(encoding="utf-8"))
+        data = json.loads((auth.home() / "models.json").read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else {}
     except (FileNotFoundError, ValueError):
         return {}
@@ -566,13 +577,16 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
            project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False) -> Path:
     sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = sessions_dir() / sid
-    d.mkdir(parents=True)
+    if os.name == "nt":
+        fcntl.private_directory(d, exist_ok=False)
+    else:
+        d.mkdir(parents=True)
     if cwd is None:
         project = False
         # Outside the session: trashing its conversation must not remove files a branch still works on.
         cwd = (auth.home() / "workspaces" / sid).resolve()
         cwd.mkdir(parents=True)
-    prompt = PROMPT.read_text(encoding="utf-8")
+    prompt = PROMPT.read_text(encoding="utf-8-sig")
     prompt += DISPLAY_NOTE if web else ""
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
     config = new_config(cwd, interactive=interactive, overrides=overrides)
@@ -742,13 +756,33 @@ def trash(d: Path) -> Path:
     # Taken even when no turn has made the lock file yet (a branch that never ran), and held until the folder has
     # moved: a turn starting meanwhile in another Freehand is refused instead of writing into it.
     (d / ".state").mkdir(exist_ok=True)
-    with open(fcntl.session_path(d), "a+") as f:
+    lock = fcntl.session_path(d)
+    if os.name == "nt":
+        fcntl.private_directory(lock.parent)
+    with open(lock, "a+") as f:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError("the model is working in that session in another Freehand; stop it there "
                                "first") from None
         return _move_to_trash(d)
+
+
+def purge(d: Path) -> None:
+    from freehand.fileops import discard
+    if os.name != "nt":
+        discard(d)
+        return
+    lock = fcntl.session_path(sessions_dir() / d.name)
+    fcntl.private_directory(lock.parent)
+    with lock.open("a+") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("The session is still in use. Stop it first.") from None
+        discard(d)
+    if not (sessions_dir() / d.name).exists():
+        lock.unlink(missing_ok=True)
 
 
 def _move_to_trash(d: Path) -> Path:
@@ -854,7 +888,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
     from freehand import export
     known = export._known_calls(d)
     try:
-        lines = (d / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+        lines = (d / "log" / "journal.jsonl").read_text(encoding="utf-8-sig").splitlines()
     except FileNotFoundError:
         lines = []
     for raw in lines:
@@ -889,7 +923,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
                 out += [f"{fence}console"]
             text = ""
             try:
-                text = Path(str(ev.get("output"))).read_text(encoding="utf-8", errors="replace").split("\n", 1)[-1]
+                text = Path(str(ev.get("output"))).read_text(encoding="utf-8-sig", errors="replace").split("\n", 1)[-1]
             except (OSError, ValueError):
                 pass
             body = text.rstrip("\n").splitlines()
@@ -1055,7 +1089,7 @@ def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:
     for root in skill_dirs(cwd, project):
         for f in sorted(root.glob("*/SKILL.md")) if root.is_dir() else []:
             try:
-                meta = front_matter(f.read_text(encoding="utf-8", errors="replace")[:8000])
+                meta = front_matter(f.read_text(encoding="utf-8-sig", errors="replace")[:8000])
             except OSError:
                 continue
             name = meta.get("name") or f.parent.name
@@ -1080,7 +1114,7 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
     mine = user_file()
     for f, tag in ([(mine, "user_instructions")] if mine else []) + [
             (f, "project_instructions") for f in (project_files(cwd) if project else [])]:
-        text = f.read_text(encoding="utf-8", errors="replace")
+        text = f.read_text(encoding="utf-8-sig", errors="replace")
         if len(text) > max_chars:
             text = text[:max_chars] + f"\n…[truncated; full file: {f}]"
         parts.append(f'<{tag} path="{f}">\n{text.strip()}\n</{tag}>')

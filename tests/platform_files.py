@@ -5,12 +5,17 @@ import subprocess
 from pathlib import Path
 
 
+def grant_users(folder: Path):
+    program = Path(os.environ["SystemRoot"]) / "System32/icacls.exe"
+    subprocess.run([str(program), str(folder), "/grant", "*S-1-5-32-545:(OI)(CI)(M)"], capture_output=True, check=True)
+
+
 def assert_private(path):
     if os.name != "nt":
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         return
     # Inherited file permissions are represented by the current user's actual SID, not the OWNER RIGHTS alias.
-    script = ("$acl = [IO.File]::GetAccessControl($env:FH_FILE); "
+    script = ("$acl = (Get-Item -LiteralPath $env:FH_FILE -Force).GetAccessControl(); "
               "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
               "$acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]) | "
               "ForEach-Object { $_.IdentityReference.Value }")
@@ -36,5 +41,5 @@ def link(alias: Path, target: Path) -> Path:
 
 
 def outside(directory: Path) -> str:
-    target = Path(__file__).resolve().parents[1] / "README.md" if os.name == "nt" else Path("/etc/hosts")
+    target = Path(os.environ["SystemRoot"]) / "win.ini" if os.name == "nt" else Path("/etc/hosts")
     return link(directory / "escape", target).relative_to(directory).as_posix()

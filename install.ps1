@@ -5,9 +5,27 @@ $ErrorActionPreference = 'Stop'
 
 function Invoke-FreehandBuildStep {
     param([string]$Program, [string[]]$Arguments)
-    & $Program @Arguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "$Program failed with exit code $LASTEXITCODE."
+    $previous = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & $Program @Arguments
+        if ($LASTEXITCODE -ne 0) {
+            throw "$Program failed with exit code $LASTEXITCODE."
+        }
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+}
+
+function Get-FreehandToolBin {
+    $previous = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        $bin = Invoke-FreehandBuildStep 'uv.exe' @('tool', 'dir', '--bin')
+        if (-not $bin) { throw 'uv did not return a tool directory.' }
+        return $bin
+    } finally {
+        [Console]::OutputEncoding = $previous
     }
 }
 
@@ -24,7 +42,7 @@ try {
         'from freehand.runtime.shellenv import shell_path; raise SystemExit(0 if shell_path() else 1)')
     Invoke-FreehandBuildStep 'uv.exe' @('tool', 'install', '--python', '3.12', '--editable', '.[copilot,vertex]')
     Invoke-FreehandBuildStep 'uv.exe' @('tool', 'update-shell')
-    $bin = & uv.exe tool dir --bin
+    $bin = Get-FreehandToolBin
     Invoke-FreehandBuildStep (Join-Path $bin 'freehand.exe') @('--version')
     if ($Desktop) {
         Invoke-FreehandBuildStep 'npm.cmd' @('--prefix', 'desktop', 'ci', '--no-fund', '--no-audit')

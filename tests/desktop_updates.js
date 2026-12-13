@@ -81,12 +81,11 @@ test("manual links select the exact architecture and package, never arbitrary as
   assert.equal(installerURL(malicious, "darwin", "arm64"), null);
 });
 
-test("unsigned Windows builds only offer a matching manual download", async () => {
-  const f = fixture({ platform: "win32", arch: "x64" }); f.answers.push(0);
-  await f.check();
-  assert.equal(f.count("updater"), 0);
-  const download = f.calls.find(([name]) => name === "open")[1];
-  assert.equal(download, base + "/download/v0.2.0/Freehand-0.2.0-windows-x64.exe");
+test("local Windows builds never contact upstream or offer an incompatible installer", async () => {
+  const f = fixture({ platform: "win32", arch: "x64" });
+  for (let i = 0; i < 2; i++) assert.match((await f.check()).message, /rebuild from source/);
+  assert.deepEqual(f.calls, []);
+  assert.equal(installerURL(release(), "win32", "x64"), base + "/download/v0.2.0/Freehand-0.2.0-windows-x64.exe");
   assert.equal(installerURL(release(), "win32", "arm64"), null);
 });
 

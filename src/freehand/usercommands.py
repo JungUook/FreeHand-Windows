@@ -55,7 +55,7 @@ def available(cwd: Path, project: bool = True, taken: Any = ()) -> list[dict[str
             if not NAME.fullmatch(name):
                 continue
             try:
-                text = f.read_text(encoding="utf-8", errors="replace")[:20000]
+                text = f.read_text(encoding="utf-8-sig", errors="replace")[:20000]
             except OSError:
                 continue
             about = session.front_matter(text).get("description") or _first_line(text)
@@ -80,7 +80,7 @@ def expand(cwd: Path, text: str, project: bool = True, taken: Any = ()) -> str |
         body = f"Use the `{name}` skill: read {command['path']} first and follow it.\n\n$ARGUMENTS"
     else:
         try:
-            body = _without_front_matter(Path(command["path"]).read_text(encoding="utf-8", errors="replace"))
+            body = _without_front_matter(Path(command["path"]).read_text(encoding="utf-8-sig", errors="replace"))
         except OSError:
             return None
     if "$ARGUMENTS" in body:

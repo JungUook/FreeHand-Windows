@@ -86,6 +86,10 @@ def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, b
                 folder = str(cwd) if cwd and cwd.is_dir() else None
                 # Keep explicit native executable paths working. Shell hooks use the same Bash as the commands.
                 native = re.match(r'^\s*"?[a-zA-Z]:[\\/].*?\.exe"?(?:\s|$)', command)
+                if os.name == "nt" and (native or re.search(r'(?:^|\s)"?(?:[A-Za-z]:|\.\.?)\\', command)):
+                    from freehand.windows_tools import command_line, server_command, split_command
+                    command = command_line(server_command(split_command(command)))
+                    native = True
                 if os.name == "nt" and not native:
                     proc = shellenv.bash(command, folder, stdout, input_data=body, stderr=stderr)
                     try:
@@ -102,7 +106,7 @@ def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, b
             if blocking:
                 return f"hook timed out after {spec['timeout_s']:g}s"
             continue
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             if blocking:
                 return f"hook could not run ({exc})"
             continue

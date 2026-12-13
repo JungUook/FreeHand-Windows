@@ -77,13 +77,16 @@ class Stdio:
         argv = [str(spec["command"]), *map(str, spec.get("args") or [])]
         try:
             if os.name == "nt":
-                from freehand.windows_tools import server_command
-                argv = server_command(argv)
-            self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                from freehand.windows_tools import command_line, helper_env, server_command
+                env = helper_env(env)
+                command = command_line(server_command(argv))
+            else:
+                command = argv
+            self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                          env=env, cwd=spec.get("cwd") or None,
                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError as exc:
-            raise McpError(f"could not start `{' '.join(argv)}` ({exc.strerror or exc})") from None
+            raise McpError(f"could not start `{argv[0]}` ({exc.strerror or exc})") from None
         self.inbox: queue.Queue[Any] = queue.Queue()
         self.errors: deque[str] = deque(maxlen=40)
         self._broken = False
@@ -295,7 +298,8 @@ def _socket_path(name: str, spec: dict[str, Any]) -> Path:
     if len(os.fsencode(path)) > 96:
         if os.name == "nt":
             key = hashlib.sha256(os.fsencode(path)).hexdigest()[:24]
-            return Path(tempfile.gettempdir()) / f"fh-{key}.sock"
+            from freehand.local_socket import socket_parent
+            return socket_parent() / f"fh-{key}.sock"
         path = Path(tempfile.gettempdir()) / f"fh-mcp-{os.getuid() if hasattr(os, 'getuid') else 0}-{sig}.sock"
     return path
 
@@ -434,11 +438,16 @@ def serve_daemon(name: str, spec: dict[str, Any], idle_s: float = DAEMON_IDLE_S)
     return 0
 
 
-def start_daemon(argv: list[str]) -> subprocess.Popen:
-    options = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+def start_daemon(argv: list[str], *, cwd: Path | None = None) -> subprocess.Popen:
+    options = dict(cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                    start_new_session=True)
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     if os.name == "nt":
+        from freehand.windows_tools import helper_env
+        from freehand.runtime import winprocess
+        options["env"] = helper_env()
+        if options["env"].get(winprocess.DAEMON_JOB):
+            return winprocess.start_service(argv, creationflags=flags, **options)
         try:
             return subprocess.Popen(argv, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **options)
         except PermissionError as exc:
@@ -465,7 +474,7 @@ class PersistentClient:
                 _unlink_socket(self.sock, sock_id)
         # The desktop app's bundled CLI is a frozen binary that takes Freehand's arguments, not Python's -m.
         prefix = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, "-m", "freehand"]
-        start_daemon([*prefix, "mcp", "_daemon", self.name])
+        start_daemon([*prefix, "mcp", "_daemon", self.name], cwd=auth.home() if os.name == "nt" else None)
         deadline = time.time() + min(15.0, self.timeout)
         while time.time() < deadline:
             if self.sock.exists():

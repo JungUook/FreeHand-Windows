@@ -17,7 +17,8 @@ def page(tmp_path, isolated_home, chrome_binary):
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:
         page.navigate(server.address(httpd, hub))
-        page.wait_for("Boolean(view.overview) && document.querySelector('#log .welcome') !== null")
+        page.wait_for("typeof view !== 'undefined' && Boolean(view.overview) "
+                      "&& document.querySelector('#log .welcome') !== null")
         page.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]})
         yield page
         assert not page.exceptions

@@ -54,6 +54,11 @@ function harness(first) {
     setInterval(fn, ms) { assert.equal(ms, 60_000); h.tick = fn; },
     async fetch(url, options) {
       const route = new URL(url).pathname;
+      if (h.allowStop && route === "/api/shutdown") {
+        assert.equal(options.method, "POST");
+        h.events.push("shutdown");
+        return { ok: true, json: async () => ({ ok: true }) };
+      }
       if (route === "/api/ping") {
         h.pings++;
         if (h.pingGate) await h.pingGate.promise;
@@ -67,12 +72,15 @@ function harness(first) {
     },
     require(name) {
       if (name === "electron") return {
-        app: { isPackaged: true, getPath: () => "/unused", requestSingleInstanceLock: () => false, quit() {} },
+        app: { isPackaged: true, getPath: () => "/unused", requestSingleInstanceLock: () => false,
+          quit() { if (h.allowStop) h.events.push("quit"); } },
         BrowserWindow: FakeWindow, ipcMain: { on() {}, handle() {} },
       };
       if (name === "node:fs") return { readFileSync(file) {
-        assert.equal(file, "/unused/state.json");
-        return JSON.stringify({ session: "#session/s1" });
+        assert.equal(file, path.join("/unused", "state.json"));
+        return JSON.stringify({ session: "#session/s1", folder: h.folder });
+      }, statSync(file) {
+        return { isDirectory: () => file === h.folder };
       } };
       if (name === "node:os") return { homedir: () => "/home" };
       if (name === "node:path") return path;
@@ -83,7 +91,7 @@ function harness(first) {
       };
       if (name === "node:child_process") return { spawn(bin, args, options) {
         assert.equal(bin, "/fake/freehand");
-        assert.deepEqual(Array.from(args), ["web", "--background"]);
+        assert.deepEqual(Array.from(args), ["web", "--background", ...(h.folder ? ["--cwd", h.folder] : [])]);
         assert.equal(options.cwd, "/home");
         assert.ok(h.outputs.length, "unexpected attempt to start a service");
         const answer = h.outputs.shift();
@@ -96,9 +104,11 @@ function harness(first) {
           if (answer instanceof Error) {
             child.stderr.emit("data", answer.message);
             child.emit("exit", 1);
+            child.emit("close", 1);
           } else {
             child.stdout.emit("data", JSON.stringify(answer) + "\n");
             child.emit("exit", 0);
+            child.emit("close", 0);
           }
         });
         return child;
@@ -108,6 +118,12 @@ function harness(first) {
   });
   vm.runInContext(source, context, { timeout: 1000 });
   h.launch = () => context.launchWithRecovery();
+  h.startWindows = () => {
+    context.process.platform = "win32";
+    h.folder = "C:/Project";
+    return context.startServer("/fake/freehand");
+  };
+  h.stop = () => { h.allowStop = true; return context.stopAndQuit(); };
   h.restart = () => context.restartService(false);
   h.state = () => vm.runInContext("({address, allowedOrigin, serviceStale, restarting})", context);
   h.inert = () => renderer.document.body.inert;
@@ -116,6 +132,16 @@ function harness(first) {
 }
 
 async function check() {
+  {
+    const h = harness({ url: NEW });
+    assert.equal((await h.startWindows()).url, NEW);
+  }
+  {
+    const h = harness({ url: NEW });
+    await h.launch();
+    await h.stop();
+    assert.deepEqual(h.events.slice(-3), ["flushed", "shutdown", "quit"]);
+  }
   for (const stale of [false, undefined]) {
     const h = harness({ url: NEW, stale });
     await h.launch();

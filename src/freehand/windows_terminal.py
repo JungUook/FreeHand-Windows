@@ -35,7 +35,7 @@ def check(ok: int) -> None:
         raise ct.WinError(ct.get_last_error())
 
 
-def spawn(exe: str, cwd: Path, env: dict[str, str], console: wt.HANDLE) -> wt.HANDLE:
+def spawn(exe: str, cwd: Path, env: dict[str, str], console: wt.HANDLE, job: wt.HANDLE) -> wt.HANDLE:
     size = ct.c_size_t()
     kernel.InitializeProcThreadAttributeList(None, 1, 0, ct.byref(size))
     attrs = ct.create_string_buffer(size.value)
@@ -49,11 +49,20 @@ def spawn(exe: str, cwd: Path, env: dict[str, str], console: wt.HANDLE) -> wt.HA
         args = [exe, "--login", "-i"] if Path(exe).stem.lower() == "bash" else [exe]
         command = ct.create_unicode_buffer(subprocess.list2cmdline(args))
         block = ct.create_unicode_buffer("".join(f"{k}={v}\0" for k, v in sorted(winprocess.spelling(env).items())))
-        # EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
-        check(kernel.CreateProcessW(exe, command, None, None, False, 0x80400, block, str(cwd),
+        # Start suspended so a launcher cannot create the interactive shell before job assignment.
+        check(kernel.CreateProcessW(exe, command, None, None, False, 0x80404, block, str(cwd),
                                     ct.byref(startup), ct.byref(info)))
-        kernel.CloseHandle(wt.HANDLE(info.thread))
-        return wt.HANDLE(info.process)
+        process, thread = wt.HANDLE(info.process), wt.HANDLE(info.thread)
+        try:
+            check(kernel.AssignProcessToJobObject(job, process))
+            check(kernel.ResumeThread(thread) != -1)
+            return process
+        except BaseException:
+            kernel.TerminateProcess(process, 1)
+            kernel.CloseHandle(process)
+            raise
+        finally:
+            kernel.CloseHandle(thread)
     finally:
         kernel.DeleteProcThreadAttributeList(attrs)
 
@@ -82,7 +91,11 @@ class Console:
             if hr:
                 raise ct.WinError(hr)
             rollback.callback(kernel.ClosePseudoConsole, self.console)
-            self.process = spawn(exe, cwd, env, self.console)
+            self.job = wt.HANDLE(winprocess.kernel.CreateJobObjectW(None, None))
+            check(self.job.value)
+            rollback.callback(kernel.CloseHandle, self.job)
+            winprocess.set_limits(self.job, running=True)
+            self.process = spawn(exe, cwd, env, self.console, self.job)
             rollback.pop_all()
         threading.Thread(target=self._wait, daemon=True, name="freehand-console-exit").start()
 
@@ -136,5 +149,13 @@ class Console:
                 return
             os.close(self.writer)
             self.writer = None
-        # Closing the console ends its attached processes. The reader continues draining until EOF.
+        # A Git Bash launcher can outlive ClosePseudoConsole during startup and hold the workspace open.
+        # Let shells exit normally first. Only a stuck terminal needs the job to stop its descendants.
         kernel.ClosePseudoConsole(self.console)
+        with self.lock:
+            try:
+                if self.exit is None:
+                    kernel.WaitForSingleObject(self.process, 1000)
+            finally:
+                # The launcher may exit before its children. Keep kill-on-close armed for those too.
+                kernel.CloseHandle(self.job)

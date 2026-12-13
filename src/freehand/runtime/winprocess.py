@@ -3,14 +3,18 @@ from __future__ import annotations
 
 import ctypes
 import nt
+import os
 import subprocess
+import uuid
 import weakref
 from ctypes import wintypes
 from typing import Any
 
 kernel = ctypes.WinDLL("kernel32", use_last_error=True)
 kernel.CreateJobObjectW.restype = kernel.OpenThread.restype = kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+kernel.OpenProcess.restype = kernel.OpenJobObjectW.restype = wintypes.HANDLE
 kernel.ResumeThread.restype = wintypes.DWORD
+DAEMON_JOB = "_FREEHAND_MCP_JOB"
 INVALID = wintypes.HANDLE(-1).value
 
 
@@ -55,8 +59,7 @@ def resume(pid: int) -> None:
         kernel.CloseHandle(snapshot)
 
 
-def allow_daemon(job: wintypes.HANDLE) -> None:
-    # Permit explicit CREATE_BREAKAWAY_FROM_JOB for the persistent MCP service. Other children stay in the job.
+def set_limits(job: wintypes.HANDLE, *, running: bool) -> None:
     class Limits(ctypes.Structure):
         _fields_ = [("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64), ("flags", wintypes.DWORD),
                     ("min_set", ctypes.c_size_t), ("max_set", ctypes.c_size_t), ("active", wintypes.DWORD),
@@ -66,34 +69,129 @@ def allow_daemon(job: wintypes.HANDLE) -> None:
         _fields_ = [("basic", Limits), ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
 
     limits = Extended()
-    limits.basic.flags = 0x800  # JOB_OBJECT_LIMIT_BREAKAWAY_OK
+    # MSYS itself requests breakaway for ordinary programs, so never grant it to a command or terminal.
+    limits.basic.flags = 0x2000 if running else 0
     if not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
         raise ctypes.WinError(ctypes.get_last_error())
+
+
+class Command(subprocess.Popen):
+    _freehand_job = None
+    _disarmed = False
+
+    def _finished(self, code):
+        if code is not None and self._freehand_job and not self._disarmed:
+            set_limits(self._freehand_job, running=False)
+            self._disarmed = True
+        return code
+
+    def wait(self, timeout=None):
+        return self._finished(super().wait(timeout))
+
+    def poll(self):
+        return self._finished(super().poll())
 
 
 def launch(argv: list[str], **kwargs: Any) -> subprocess.Popen:
     job = wintypes.HANDLE(kernel.CreateJobObjectW(None, None))
     if not job:
         raise ctypes.WinError(ctypes.get_last_error())
-    proc = None
+    proc = services = None
     try:
-        allow_daemon(job)
+        set_limits(job, running=True)
+        # MCP registers its daemon in a nested job. Membership follows its children even after reparenting.
+        name = "Freehand-MCP-" + uuid.uuid4().hex
+        services = wintypes.HANDLE(kernel.CreateJobObjectW(None, name))
+        if not services:
+            raise ctypes.WinError(ctypes.get_last_error())
+        env = kwargs.get("env")
+        kwargs["env"] = {**(os.environ if env is None else env), DAEMON_JOB: name}
         # CREATE_SUSPENDED | CREATE_NO_WINDOW prevents races and flashing console windows from desktop commands.
-        proc = subprocess.Popen(argv, creationflags=4 | subprocess.CREATE_NO_WINDOW, **kwargs)
+        proc = Command(argv, creationflags=4 | subprocess.CREATE_NO_WINDOW, **kwargs)
         if not kernel.AssignProcessToJobObject(job, wintypes.HANDLE(int(proc._handle))):
             raise ctypes.WinError(ctypes.get_last_error())
         resume(proc.pid)
     except BaseException:
+        if services:
+            kernel.CloseHandle(services)
         kernel.CloseHandle(job)
         if proc is not None:
             proc.kill()
             proc.wait()
         raise
     proc._freehand_job = job
+    proc._services = services
+    weakref.finalize(proc, kernel.CloseHandle, services)
     weakref.finalize(proc, kernel.CloseHandle, job)
     return proc
 
 
-def kill(proc: subprocess.Popen) -> None:
-    if not kernel.TerminateJobObject(proc._freehand_job, 1):
+def start_service(argv: list[str], **kwargs: Any) -> subprocess.Popen:
+    env = kwargs["env"]
+    name = env.pop(DAEMON_JOB, "")
+    services = wintypes.HANDLE(kernel.OpenJobObjectW(1, False, name)) if name else None  # JOB_OBJECT_ASSIGN_PROCESS
+    if not services:
+        return subprocess.Popen(argv, **kwargs)
+    proc = None
+    try:
+        kwargs["creationflags"] |= 4  # CREATE_SUSPENDED
+        proc = subprocess.Popen(argv, **kwargs)
+        if not kernel.AssignProcessToJobObject(services, wintypes.HANDLE(int(proc._handle))):
+            raise ctypes.WinError(ctypes.get_last_error())
+        resume(proc.pid)
+        return proc
+    except BaseException:
+        if proc is not None:
+            proc.kill()
+            proc.wait()
+        raise
+    finally:
+        kernel.CloseHandle(services)
+
+
+def _members(job: wintypes.HANDLE) -> list[int]:
+    count = 32
+    while True:
+        # JobObjectBasicProcessIdList has two DWORDs followed by pointer-sized process IDs.
+        size = 8 + count * ctypes.sizeof(ctypes.c_size_t)
+        buf = ctypes.create_string_buffer(size)
+        if kernel.QueryInformationJobObject(job, 3, buf, size, None):
+            n = wintypes.DWORD.from_buffer(buf, 4).value
+            return list((ctypes.c_size_t * n).from_buffer(buf, 8))
+        if ctypes.get_last_error() != 234:  # ERROR_MORE_DATA
+            raise ctypes.WinError(ctypes.get_last_error())
+        count *= 2
+
+
+def _in_job(process: wintypes.HANDLE, job: wintypes.HANDLE) -> bool:
+    result = wintypes.BOOL()
+    if not kernel.IsProcessInJob(process, job, ctypes.byref(result)):
         raise ctypes.WinError(ctypes.get_last_error())
+    return bool(result.value)
+
+
+def kill(proc: subprocess.Popen) -> None:
+    job, services = proc._freehand_job, proc._services
+    if not _members(services):
+        if not kernel.TerminateJobObject(job, 1):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return
+    # Most cancellations use TerminateJobObject. For commands that started a persistent service, close
+    # only the command's members. Recheck membership on a pinned handle to avoid killing a reused PID.
+    while True:
+        stopped = False
+        for pid in _members(job):
+            handle = wintypes.HANDLE(kernel.OpenProcess(0x101001, False, pid))  # query, synchronize, terminate
+            if not handle:
+                if ctypes.get_last_error() == 87:  # already gone
+                    continue
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                if _in_job(handle, job) and not _in_job(handle, services) and kernel.WaitForSingleObject(handle, 0):
+                    if not kernel.TerminateProcess(handle, 1) and kernel.WaitForSingleObject(handle, 0):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    stopped = True
+            finally:
+                kernel.CloseHandle(handle)
+        if not stopped:
+            break

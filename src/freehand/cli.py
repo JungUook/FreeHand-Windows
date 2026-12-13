@@ -732,7 +732,11 @@ def cmd_sessions(args: argparse.Namespace) -> int:
             return 1
         import shutil
         from freehand.runtime import calltrace
-        shutil.rmtree(d)
+        try:
+            session.purge(d)
+        except (OSError, RuntimeError) as exc:
+            print(f"Could not delete session {d.name}: {exc}", file=sys.stderr)
+            return 1
         shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
         print(f"Deleted {d.name}")
         return 0
@@ -830,8 +834,9 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     import re
 
     from freehand import mcp, session
-    settings = session.read_settings()
-    raw = settings.get("mcp_servers") if isinstance(settings.get("mcp_servers"), dict) else {}
+    settings = session.load_settings()
+    raw = session.read_settings().get("mcp_servers")
+    raw = raw if isinstance(raw, dict) else {}
     known = mcp.servers(settings)
     action = args.action or "list"
     if action in ("list", "tools", "call") and os.environ.get("FREEHAND_SESSION"):
@@ -935,11 +940,19 @@ def cmd_acp(args: argparse.Namespace) -> int:
 def cmd_web(args: argparse.Namespace) -> int:
     """The interface in a browser window (or, with --json, for the desktop app that starts this)."""
     from freehand import daemon, server
+    if args.stop:
+        try:
+            print("Stopped the background server." if daemon.stop() else "No background server is running.")
+            return 0
+        except (RuntimeError, OSError, ValueError) as exc:
+            print(f"Could not stop the background server: {exc}", file=sys.stderr)
+            return 1
+    cwd = Path(args.cwd).resolve() if args.cwd else Path.cwd()
     if args.daemon:
-        return daemon.serve(Path.cwd())
+        return daemon.serve(cwd)
     if args.background:
         try:
-            print(json.dumps(daemon.ensure(Path.cwd())), flush=True)
+            print(json.dumps(daemon.ensure(cwd)), flush=True)
         except RuntimeError as exc:
             print(str(exc), file=sys.stderr)
             return 1
@@ -1081,16 +1094,23 @@ def cmd_gc(args: argparse.Namespace) -> int:
     freed = 0
     actions: list[str] = []
 
-    def remove(path: Path, label: str) -> None:
-        nonlocal freed
+    failed = False
+
+    def remove(path: Path, label: str, marker: str = "") -> bool:
+        from freehand import fileops
+        nonlocal freed, failed
         size = _dir_bytes(path)
+        if not dry:
+            try:
+                fileops.remove(path, marker=marker)
+            except OSError as exc:
+                failed = True
+                freed += max(0, size - _dir_bytes(path))
+                actions.append(f"  could not remove {label} ({exc})")
+                return False
         freed += size
         actions.append(f"  {'would remove' if dry else 'removed'} {label} ({_fmt_bytes(size)})")
-        if not dry:
-            if path.is_dir() and not path.is_symlink():
-                shutil.rmtree(path, ignore_errors=True)
-            else:
-                path.unlink(missing_ok=True)
+        return True
 
     # 1. Trash entries older than --days
     trash = home / "trash"
@@ -1102,8 +1122,8 @@ def cmd_gc(args: argparse.Namespace) -> int:
                     trashed_at = (entry / session.TRASHED_AT).stat().st_mtime
                 except (FileNotFoundError, NotADirectoryError):
                     trashed_at = entry.stat().st_mtime
-                if trashed_at < cutoff:
-                    remove(entry, f"trash/{entry.name}")
+                if trashed_at < cutoff and remove(entry, f"trash/{entry.name}"):
+                    continue
                 else:
                     # A session in the trash can still be moved back, so its trace stays with it. A name clash in
                     # the trash adds "-<unix time>" to the session's name.
@@ -1118,6 +1138,13 @@ def cmd_gc(args: argparse.Namespace) -> int:
     sess_dir = session.sessions_dir()
     known_ids = {d.name for d in sess_dir.iterdir() if d.is_dir()} if sess_dir.is_dir() else set()
     known_ids |= trashed_ids
+    if os.name == "nt":
+        for lock in (home / "locks").glob("*.lock"):
+            if lock.stem not in known_ids:
+                remove(lock, f"locks/{lock.name} (orphaned)")
+        for entry in (home / "deleting").glob("*"):
+            if entry.stat().st_mtime < cutoff:
+                remove(entry, f"deleting/{entry.name} (interrupted deletion)")
     trace_root = home / "trace"
     if trace_root.is_dir():
         for entry in sorted(trace_root.iterdir()):
@@ -1143,11 +1170,18 @@ def cmd_gc(args: argparse.Namespace) -> int:
             if not repo.is_dir():
                 continue
             wf = repo / "workdir"
+            # NTFS may timestamp a new directory at the same clock tick as gc --days 0.
+            expired = (os.name == "nt" and float(args.days) == 0) or repo.stat().st_mtime < cutoff
             if wf.is_file():
                 target = Path(wf.read_text(encoding="utf-8", errors="replace").strip())
                 # An unmounted drive looks like a deleted project, so the repo also has to be old.
-                if not target.exists() and repo.stat().st_mtime < cutoff:
-                    remove(repo, f"snapshots/{repo.name} (missing workdir)")
+                if not target.exists() and expired:
+                    remove(repo, f"snapshots/{repo.name} (missing workdir)", "workdir" if os.name == "nt" else "")
+                    continue
+            elif os.name == "nt" and expired:
+                import re
+                if re.fullmatch(r".+-[0-9a-f]{16}", repo.name) and not repo.is_symlink():
+                    remove(repo, f"snapshots/{repo.name} (missing marker)")
                     continue
             if not dry and shellenv.which("git.exe" if os.name == "nt" else "git") and (repo / "HEAD").exists():
                 subprocess.run([session.GIT[0], f"--git-dir={repo}", "gc", "--auto", "--quiet"],
@@ -1161,7 +1195,7 @@ def cmd_gc(args: argparse.Namespace) -> int:
         print(f"{'Would free' if dry else 'Freed'} {_fmt_bytes(freed)}.")
     else:
         print(f"Nothing to clean (threshold: {args.days:g} days).")
-    return 0
+    return int(failed)
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
@@ -1316,6 +1350,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("web", help="the interface in a browser window, served to this machine only")
     p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: any free one)")
     p.add_argument("--no-open", action="store_true", help="print the address instead of opening a browser")
+    p.add_argument("--stop", action="store_true", help="stop the idle background web server")
+    p.add_argument("--cwd", help=argparse.SUPPRESS)
     p.add_argument("--background", action="store_true",
                    help="for the desktop app: use the server running in the background, or start one that outlives "
                         "the app, and print its address as one JSON line")

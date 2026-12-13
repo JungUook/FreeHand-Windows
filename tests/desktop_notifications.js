@@ -49,7 +49,16 @@ const screen = {
 };
 
 const app = {
-  isPackaged: true, getPath: () => "/unused",
+  isPackaged: true,
+  getPath(name) {
+    if (name === "appData") throw Error("No registered profile");
+    return "/unused";
+  },
+  setPath(name, folder) {
+    assert.equal(name, "userData");
+    assert.equal(path.basename(folder), "Freehand");
+  },
+  setAppUserModelId(id) { assert.equal(id, "local.freehand.windows"); },
   requestSingleInstanceLock: () => false, quit() {},
   ...(platform === "darwin" ? { dock: { setBadge: (value) => badges.push(value) } } : {}),
 };
@@ -60,7 +69,10 @@ const context = vm.createContext({
       app, BrowserWindow: FakeWindow, screen,
       ipcMain: { on: (channel, handler) => listeners.set(channel, handler), handle() {} },
     };
-    if (name === "node:fs") return { readFileSync() { throw new Error("No saved state"); } };
+    if (name === "node:fs") return {
+      existsSync: file => path.basename(file) === "Freehand", mkdirSync() {},
+      readFileSync() { throw new Error("No saved state"); },
+    };
     if (name === "node:path" || name === "node:os") return require(name);
     if (name === "./package.json") return {};
     if (name === "./recovery") return {};

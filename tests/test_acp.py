@@ -155,6 +155,9 @@ def test_prompt_bash_stream_and_reload(peers, tmp_path):
 
 def test_cancel_running_command_and_continue(peers, tmp_path):
     command = "echo $$ > command.pid; printf started; sleep 20; touch should-not-exist"
+    if os.name == "nt":
+        command = ("echo $$ > command.pid; printf started; "
+                   "for i in {1..100}; do echo x >> heartbeat; sleep .2; done; touch should-not-exist")
     srv = FakeResponses([[call("bash", 1, command=command)], [say("Again")]])
     configure(srv)
     try:
@@ -169,6 +172,10 @@ def test_cancel_running_command_and_continue(peers, tmp_path):
         pid = int((tmp_path / "command.pid").read_text())
         if os.name != "nt":  # Windows os.kill(pid, 0) terminates, and MSYS PIDs are not Win32 PIDs.
             os.kill(pid, 0)
+        else:
+            from repl_driver import wait_until
+            beat = tmp_path / "heartbeat"
+            wait_until(lambda: beat.exists() and beat.stat().st_size >= 4)
         busy = peer.response(peer.prompt(sid, "must not steer"))
         assert "error" in busy
         peer.send("session/cancel", {"sessionId": sid}, notification=True)
@@ -176,6 +183,10 @@ def test_cancel_running_command_and_continue(peers, tmp_path):
         if os.name != "nt":
             with pytest.raises(ProcessLookupError):
                 os.kill(pid, 0)
+        else:
+            size = beat.stat().st_size
+            time.sleep(1)
+            assert beat.stat().st_size == size
         assert not (tmp_path / "should-not-exist").exists()
         assert peer.response(peer.prompt(sid, "continue"))["result"]["stopReason"] == "end_turn"
     finally:
@@ -476,7 +487,9 @@ def test_a_prompt_another_process_took_first_is_reported_as_not_sent(tmp_path):
         def taken_first(*args):
             # another Freehand process takes the session after send() found it free and before the turn locks it
             ctl.work = work
-            with open(fcntl.session_path(ctl.dir), "a+") as elsewhere:
+            lock = fcntl.session_path(ctl.dir)
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            with lock.open("a+") as elsewhere:
                 fcntl.flock(elsewhere, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 work(*args)
 

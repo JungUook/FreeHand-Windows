@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import sqlite3
 from pathlib import Path
 from typing import Any, Iterator
@@ -18,6 +19,10 @@ def connect() -> Iterator[sqlite3.Connection]:
     root = auth.home()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = root / "workbench.sqlite3"
+    if os.name == "nt" and not path.exists():
+        from freehand.runtime import filelock
+        with contextlib.suppress(FileExistsError):
+            os.close(filelock.private_output(path))
     db = sqlite3.connect(path, timeout=10)
     path.chmod(0o600)
     db.execute("CREATE TABLE IF NOT EXISTS ui (key TEXT PRIMARY KEY, value TEXT NOT NULL)")

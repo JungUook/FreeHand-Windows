@@ -56,6 +56,20 @@ class SnapshotConflict(SnapshotError):
                          "places. Nothing was restored, so those changes are kept.")
 
 
+def _batches(paths: list[str]):
+    # Leave room for the executable, git config, work tree and repository paths in CreateProcessW.
+    group, units = [], 0
+    for path in paths:
+        cost = len(subprocess.list2cmdline([path]).encode("utf-16-le")) // 2 + 1 if os.name == "nt" else 0
+        if group and (len(group) == 200 or units + cost > 24000):
+            yield group
+            group, units = [], 0
+        group.append(path)
+        units += cost
+    if group:
+        yield group
+
+
 def store_for(workdir: Path) -> Path:
     """The folder's snapshot repository, shared by every session that works in it."""
     try:
@@ -147,7 +161,31 @@ class Snapshots:
                     self._held = 0
                     self._flocked = False
 
-    def _git(self, *args: str, check: bool = True) -> str:
+    def _populate(self, cmd, env):
+        """The first add can write thousands of CRLF objects. Time out only when writes stall."""
+        def progress():
+            return sum(1 for folder in (self.git_dir / "objects").glob("??") for _ in folder.iterdir())
+
+        previous = progress()
+        with subprocess.Popen(cmd, cwd=self.workdir, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
+                              errors="replace") as child:
+            try:
+                while True:
+                    try:
+                        out, err = child.communicate(timeout=TIMEOUT_S)
+                        return subprocess.CompletedProcess(cmd, child.returncode, out, err)
+                    except subprocess.TimeoutExpired:
+                        current = progress()
+                        if current <= previous:
+                            raise
+                        previous = current
+            except BaseException:
+                child.kill()
+                child.communicate()
+                raise
+
+    def _git(self, *args: str, check: bool = True, initial: bool = False) -> str:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         # The repository sits on FREEHAND_HOME's file system. Where the work tree's ignores case and that one does
         # not (a Windows drive in WSL), git must compare names as the work tree does: otherwise a case-only rename
@@ -161,16 +199,26 @@ class Snapshots:
             case += ["-c", "core.autocrlf=false", "-c", "core.longpaths=true"]
         with self._locked():
             try:
-                out = subprocess.run(
-                    [*GIT, *case, f"--git-dir={self.git_dir}", f"--work-tree={self.workdir}", *IDENTITY, *args],
-                    cwd=self.workdir, stdin=subprocess.DEVNULL, capture_output=True,
-                    encoding="utf-8", errors="replace", timeout=TIMEOUT_S, env=env)
-            except FileNotFoundError:
-                self._permanent_disabled = True
-                raise SnapshotError("git is not installed") from None
+                cmd = [*GIT, *case, f"--git-dir={self.git_dir}", f"--work-tree={self.workdir}", *IDENTITY, *args]
+                if initial:
+                    out = self._populate(cmd, env)
+                else:
+                    out = subprocess.run(cmd, cwd=self.workdir, stdin=subprocess.DEVNULL, capture_output=True,
+                                         encoding="utf-8", errors="replace", timeout=TIMEOUT_S, env=env)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 206:
+                    raise SnapshotError("Git command or path exceeds the Windows length limit.") from exc
+                if isinstance(exc, FileNotFoundError) and self.workdir.is_dir():
+                    self._permanent_disabled = True
+                    self.disabled = "undo is off for this session: git is not installed"
+                    raise SnapshotError("git is not installed") from None
+                raise SnapshotError(str(exc)) from exc
             except subprocess.TimeoutExpired:
                 if self._flocked:
                     self._clear_stale_index_lock()
+                if initial:
+                    raise SnapshotError("Initial snapshot stalled. The next checkpoint will reuse saved objects.") \
+                        from None
                 raise SnapshotTimeout(f"snapshot took longer than {TIMEOUT_S}s (too many files?)") from None
         if check and out.returncode != 0:
             raise SnapshotError((out.stderr or out.stdout).strip()[:500])
@@ -199,10 +247,24 @@ class Snapshots:
                         f.write("/" + _literal(private.relative_to(self.workdir.resolve()).as_posix()) + "/\n")
                 (self.git_dir / "workdir").write_text(str(self.workdir.resolve()) + "\n", encoding="utf-8")
                 self._borrow_objects()
+            if os.name == "nt":
+                attrs = self.git_dir / "info" / "attributes"
+                if not attrs.exists():
+                    attrs.write_bytes(b"* -text -eol -filter -ident -working-tree-encoding\n")
             # A nested repository with no commit yet cannot be a gitlink, and `add -A` fails on it (which turned undo
             # off). It is skipped only until it has a commit, so the restore check still sees it then.
             unborn = [p for p in self._leave_out_large() if not self._has_commit(p)]
-            self._git("add", "-A", "--", ".", *(f":(exclude,literal){p.rstrip('/')}" for p in unborn))
+            specs = [".", *(f":(exclude,literal){p.rstrip('/')}" for p in unborn)]
+            initial = os.name == "nt" and not (self.git_dir / "index").exists()
+            if os.name == "nt" and unborn:
+                with tempfile.TemporaryDirectory() as temp:
+                    path = Path(temp) / "paths"
+                    path.write_bytes("\0".join(specs).encode("utf-8"))
+                    self._git("add", "-A", f"--pathspec-from-file={path}", "--pathspec-file-nul", initial=initial)
+            elif initial:
+                self._git("add", "-A", "--", *specs, initial=True)
+            else:
+                self._git("add", "-A", "--", *specs)
             self._git("commit", "-q", "--allow-empty", "--no-verify", "-m", message)
             return self._git("rev-parse", "HEAD").strip()
 
@@ -364,8 +426,8 @@ class Snapshots:
     def _tree(self, commit: str, paths: list[str]) -> dict[str, tuple[str, str]]:
         """path -> (mode, object id) in *commit*, for those of *paths* it has."""
         wanted, found = set(paths), {}
-        for i in range(0, len(paths), 200):
-            for row in self._git("ls-tree", "-r", "-z", "--full-tree", commit, "--", *paths[i:i + 200]).split("\0"):
+        for group in _batches(paths):
+            for row in self._git("ls-tree", "-r", "-z", "--full-tree", commit, "--", *group).split("\0"):
                 meta, _, path = row.partition("\t")
                 if path in wanted:
                     mode, _, oid = meta.split(" ")
@@ -416,6 +478,19 @@ class Snapshots:
         """What changed between *commit* and *to* (the files now when None): each file with its status and line
         counts, and the unified diff (cut at *max_chars*). *path* narrows it to a file or a folder."""
         spec = ["--", path] if path else ["--", *(f":(literal){p}" for p in paths)] if paths else []
+        if os.name == "nt" and paths and not path:
+            groups = list(_batches(list(dict.fromkeys(spec[1:]))))
+            if len(groups) > 1:
+                with self._locked():
+                    to = to or self._commit("now")
+                    files, patch = [], ""
+                    for group in groups:
+                        result = self.diff(commit, to, max(0, max_chars + 1 - len(patch)),
+                                           paths=[p[len(":(literal)"):] for p in group])
+                        files.extend(result["files"])
+                        patch += result["patch"]
+                return {"commit": commit, "to": to, "files": files, "patch": patch[:max_chars],
+                        "cut": len(patch) > max_chars}
         with self._locked():
             to = to or self._commit("now")
             status = dict(reversed(pair) for pair in self._pairs(
@@ -515,8 +590,8 @@ class Snapshots:
                 self._clear_dir(path)
                 by_source.setdefault(source, []).append(path)
         for source, paths in by_source.items():
-            for i in range(0, len(paths), 200):
-                self._git("checkout", source, "--", *paths[i:i + 200])
+            for group in _batches(paths):
+                self._git("checkout", source, "--", *group)
         # The files as they were, should the person want back what the overwrite replaced.
         self.overwritten = (now, conflicts) if conflicts else None
         return changes
@@ -567,25 +642,25 @@ class Snapshots:
                                 "No files were changed; checkpoints were kept.") from None
 
     def _remove(self, path: str) -> None:
-        import shutil
+        from freehand.fileops import remove
         target = self.workdir / path
         try:
-            if target.is_dir() and not target.is_symlink():
-                shutil.rmtree(target)
-            else:
-                target.unlink()
-        except FileNotFoundError:
-            pass
-        parent = target.parent
-        while parent != self.workdir and parent.is_dir() and not any(parent.iterdir()):
-            parent.rmdir()
-            parent = parent.parent
+            remove(target)
+            parent = target.parent
+            while parent != self.workdir and parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+                parent = parent.parent
+        except OSError as exc:
+            raise SnapshotError(f"Could not remove {path}: {exc}") from exc
 
     def _clear_dir(self, path: str) -> None:
-        import shutil
         target = self.workdir / path
         if target.is_dir() and not target.is_symlink():
-            shutil.rmtree(target)
+            from freehand.fileops import remove
+            try:
+                remove(target)
+            except OSError as exc:
+                raise SnapshotError(f"Could not clear {path}: {exc}") from exc
 
     def _restore(self, commit: str, changes: list[tuple[str, str]] | None = None) -> list[tuple[str, str]]:
         if changes is None:
@@ -598,8 +673,8 @@ class Snapshots:
             else:
                 self._clear_dir(path)
                 to_checkout.append(path)
-        for i in range(0, len(to_checkout), 200):
-            self._git("checkout", commit, "--", *to_checkout[i:i + 200])
+        for group in _batches(to_checkout):
+            self._git("checkout", commit, "--", *group)
         return changes
 
 

@@ -270,8 +270,17 @@ def test_file_matrix_previews_menus_downloads_copy_and_finder(review, launches, 
         page.wait_for('copiedPath === ' + json.dumps(str(folder / name)))
         right_click(page, selector)
         menu_item(page, 'Download')
-        wait_until(lambda: (downloads / name).exists(), what=f'{name} download')
-        assert (downloads / name).read_bytes() == (folder / name).read_bytes()
+        # A Windows download can be visible before Chrome releases its exclusive handle.
+        expected = (folder / name).read_bytes()
+
+        def downloaded():
+            try:
+                return (downloads / name).read_bytes() == expected
+            except (PermissionError, FileNotFoundError):
+                return False
+
+        wait_until(downloaded, what=f'{name} download with matching bytes')
+        assert (downloads / name).read_bytes() == expected
         right_click(page, selector)
         menu_item(page, 'Show in Finder')
         wait_until(lambda: len(launches) == count + 1, what='Finder command')

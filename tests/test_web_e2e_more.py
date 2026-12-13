@@ -397,7 +397,7 @@ def test_try_again_sends_the_images_of_the_message_again(tmp_path, isolated_home
         page.eval(f"view.images.push({{name: 'dot.png', data: {base64.b64encode(PNG).decode()!r}, "
                   "url: 'data:image/png;base64,' + " + repr(base64.b64encode(PNG).decode()) + "}); drawThumbs()")
         send(page, "what is in it")
-        page.wait_for("Boolean(document.querySelector('.receipt.err .again'))", timeout=20)
+        page.wait_for(f"{IDLE} && Boolean(document.querySelector('.receipt.err .again'))", timeout=20)
         page.eval("document.querySelector('.receipt.err .again').click()")
         page.wait_for(f"{IDLE} && document.body.innerText.includes('answer 2')", timeout=20)
         assert page.eval("document.querySelectorAll('.you').length") == 1

@@ -21,7 +21,19 @@ const context = vm.createContext({
   __dirname: root, URL, process: { env: {}, platform },
   require(name) {
     if (name === "electron") return {
-      app: { isPackaged: true, getPath: () => "/unused", requestSingleInstanceLock: () => false, quit() {} },
+      app: {
+        isPackaged: true,
+        getPath(name) {
+          if (name === "appData") throw Error("No registered profile");
+          return "/unused";
+        },
+        setPath(name, folder) {
+          assert.equal(name, "userData");
+          assert.equal(nativePath.basename(folder), "Freehand Local");
+        },
+        setAppUserModelId(id) { assert.equal(id, "local.freehand.windows"); },
+        requestSingleInstanceLock: () => false, quit() {},
+      },
       BrowserWindow: FakeWindow,
       ipcMain: { on() {}, handle: (name, handler) => handlers.set(name, handler) },
       nativeImage: { async createThumbnailFromPath(file, size) {
@@ -31,6 +43,7 @@ const context = vm.createContext({
       } },
     };
     if (name === "node:fs") return {
+      existsSync: () => false, mkdirSync() {},
       readFileSync() { throw Error("No saved state"); },
       promises: { async stat(file) {
         stats.push(file);

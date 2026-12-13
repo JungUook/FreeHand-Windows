@@ -1862,6 +1862,9 @@ class Interactive:
                     self.renderer.notice(f"stopped: {command.splitlines()[0][:60]}", "warn")
                     return
                 rc, output = got
+        except OSError as exc:
+            self.renderer.notice(str(exc), "warn")
+            return
         except KeyboardInterrupt:
             self.renderer.notice("stopped", "warn")
             return
@@ -2540,7 +2543,16 @@ class Interactive:
         elif cmd == "/context":
             path = self.dir / "transcript.json"
             before = path.read_bytes() if path.exists() else b""
-            subprocess.call(context_editor(path))
+            try:
+                argv = context_editor(path)
+                if os.name == "nt":
+                    from freehand.windows_tools import command_line, helper_env
+                    subprocess.call(command_line(argv), env=helper_env())
+                else:
+                    subprocess.call(argv)
+            except (OSError, ValueError) as exc:
+                self.say(f"Could not launch editor: {exc}", "red")
+                return
             if self.log is not None:              # the editor may have left the alternate screen
                 sys.stdout.write("\x1b[?1049h")
                 sys.stdout.flush()

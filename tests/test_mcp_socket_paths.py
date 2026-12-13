@@ -10,10 +10,18 @@ from freehand import mcp
 def test_unicode_home_uses_the_short_socket_fallback(monkeypatch):
     monkeypatch.setattr(mcp.auth, "home", lambda: Path("/home/" + "用" * 30))
     monkeypatch.setattr(Path, "mkdir", lambda *args, **kwargs: None)
-    monkeypatch.setattr(mcp.tempfile, "gettempdir", lambda: "/tmp")
-    path = mcp._socket_path("server", {"command": "fake"})
-    assert path.parent == Path("/tmp")
-    assert len(os.fsencode(path)) <= 96
+    if os.name == "nt":
+        # The real selector checks directory existence and ACLs before accepting a fallback.
+        with mcp.tempfile.TemporaryDirectory() as temp:
+            monkeypatch.setattr(mcp.tempfile, "gettempdir", lambda: temp)
+            path = mcp._socket_path("server", {"command": "fake"})
+            assert path.parent == Path(temp)
+            assert len(os.fsencode(path)) <= 96
+    else:
+        monkeypatch.setattr(mcp.tempfile, "gettempdir", lambda: "/tmp")
+        path = mcp._socket_path("server", {"command": "fake"})
+        assert path.parent == Path("/tmp")
+        assert len(os.fsencode(path)) <= 96
 
 
 def test_short_ascii_home_keeps_its_private_socket_directory(monkeypatch):

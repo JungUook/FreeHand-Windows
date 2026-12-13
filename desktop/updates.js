@@ -131,12 +131,12 @@ function createUpdates({ currentVersion, channel, platform, arch, packageType, m
   }
 
   async function check() {
+    if (platform === "win32") {
+      return { message: "To update Freehand Local, rebuild from source. See docs/windows.ko.md." };
+    }
     if (ready) return install();
     const release = latestRelease(await releases(channel), currentVersion, channel);
     if (!release) return { message: `You're up to date on the ${channel} channel.` };
-    if (platform === "win32") {
-      return manual(release, "This Windows build is unsigned and requires a manual update.");
-    }
     if ((platform === "darwin" && !macSigned) || (platform === "linux" && !["AppImage", "deb"].includes(packageType))
       || !installerNames(release.tag_name.slice(1), platform, arch, packageType).length) {
       return manual(release, platform === "darwin"

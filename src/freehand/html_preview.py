@@ -30,7 +30,8 @@ class HTMLPreviews:
         with self.lock:
             if self.httpd is None:
                 handler = type("DocumentHandler", (PreviewHandler,), {"previews": self})
-                self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+                from freehand.runtime.auth import LocalServer
+                self.httpd = LocalServer(("127.0.0.1", 0), handler)
                 self.httpd.daemon_threads = True
                 threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": .1}, daemon=True).start()
             root = path.parent

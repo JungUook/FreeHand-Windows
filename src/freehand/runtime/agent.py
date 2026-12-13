@@ -335,8 +335,13 @@ def read_json(path: Path, default: Any) -> Any:
 
 def write_json(path: Path, data: Any) -> bytes:
     raw = (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_bytes(raw)
+    if os.name == "nt":
+        tmp = path.with_name(f".{path.name}.{os.urandom(8).hex()}.tmp")
+        with os.fdopen(fcntl.private_output(tmp), "wb") as stream:
+            stream.write(raw)
+    else:
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_bytes(raw)
     fcntl.replace(tmp, path)
     return raw
 
@@ -1585,7 +1590,9 @@ class Agent:
     def _session_lock(self) -> Iterator[None]:
         """Advisory lock per session directory so two processes (e.g. CLI and Web) cannot corrupt one session."""
         path = fcntl.session_path(self.h)
-        if path.parent == self.state_dir:
+        if os.name == "nt":
+            fcntl.private_directory(path.parent)
+        elif path.parent == self.state_dir:
             self.state_dir.mkdir(parents=True, exist_ok=True)
         with open(path, "a+") as f:
             try:

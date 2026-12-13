@@ -53,24 +53,8 @@ def copy_unicode(text: str) -> None:
 
 def private_access(path: Path) -> bool | None:
     """Check access rules without reading the file or changing a user-selected directory."""
-    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    script = """$ErrorActionPreference = 'Stop'
-$allowed = @('S-1-3-4','S-1-5-18','S-1-5-32-544',[Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
-$acl = (Get-Item -Force -LiteralPath $env:FH_ACL_PATH).GetAccessControl()
-$rules = $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
-foreach ($rule in $rules) {
-  if ($rule.AccessControlType -eq 'Allow' -and $allowed -notcontains $rule.IdentityReference.Value) {exit 3}
-}
-if ($rules.Count -eq 0) {exit 4}
-exit 0"""
-    try:
-        proc = subprocess.run([str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
-                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              cwd=powershell.parent, env=dict(os.environ, FH_ACL_PATH=str(path)), timeout=10,
-                              creationflags=subprocess.CREATE_NO_WINDOW)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return {0: True, 3: False}.get(proc.returncode)
+    from freehand.runtime import filelock
+    return filelock.private_access(path)
 
 
 def split_command(line: str) -> list[str]:
@@ -104,6 +88,14 @@ def native_path(raw: str) -> str:
     return raw
 
 
+def helper_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    # npm shims invoke bare node through cmd. Never use a project file as the helper's executable.
+    child = dict(os.environ if env is None else env)
+    child.pop("NODEFAULTCURRENTDIRECTORYINEXEPATH", None)
+    child["NoDefaultCurrentDirectoryInExePath"] = "1"
+    return child
+
+
 def open_editor(args: list[str]) -> None:
     # Launch the GUI directly. Passing arbitrary filenames through an editor's .cmd shim would invoke cmd.exe.
     name = args[0]
@@ -118,7 +110,7 @@ def open_editor(args: list[str]) -> None:
     if not program:
         raise FileNotFoundError(exe)
     subprocess.Popen([program, *args[1:]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+                     stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW, env=helper_env())
 
 
 def server_command(argv: list[str]) -> list[str]:
@@ -136,5 +128,32 @@ def server_command(argv: list[str]) -> list[str]:
         program = which(argv[0])
         if not program:
             raise FileNotFoundError(argv[0])
-        return [program, *argv[1:]]
-    return argv
+        command = Path(program)
+    if command.suffix.lower() in (".cmd", ".bat"):
+        # Bypass simple literal forwarding shims. Do not try to interpret arbitrary batch instructions.
+        with command.open("rb") as stream:
+            raw = stream.read(8193).decode("utf-8-sig", "replace").strip()
+        if len(raw) <= 8192 and re.fullmatch(r'@?"[^"%\r\n]+\.exe"(?: "[^"%\r\n]*")* %\*', raw, re.I):
+            target = split_command(raw.lstrip("@")[:-3])
+            if Path(target[0]).is_absolute() and "\ufffd" not in raw:
+                return [*target, *argv[1:]]
+        # cmd reparses the command string even with shell=False. Refuse ambiguous expansion or redirection.
+        if any(re.search(r'["%\r\n]', part) for part in [str(command), *argv[1:]]):
+            raise OSError("Batch launcher cannot safely pass these arguments. Configure the executable directly.")
+    return [str(command), *argv[1:]]
+
+
+def command_line(argv: list[str]) -> str | list[str]:
+    """Serialize a validated batch invocation for CreateProcessW. All other programs take ordinary argv."""
+    if Path(argv[0]).suffix.lower() not in (".cmd", ".bat"):
+        return argv
+    # list2cmdline targets the C runtime. cmd.exe instead needs quotes even around a path such as R&D.
+    # /s removes just the outer pair, leaving the launcher and every argument individually quoted.
+    shell = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
+    def quote(arg: str) -> str:
+        # A shim forwarding %* passes the quotes on to the C runtime. Escape the run before the closing quote.
+        trailing = len(arg) - len(arg.rstrip("\\"))
+        return '"' + arg + "\\" * trailing + '"'
+
+    quoted = " ".join(quote(arg) for arg in argv)
+    return f'"{shell}" /d /v:off /s /c "{quoted}"'

@@ -274,6 +274,9 @@ class Server:
             reply = {"error": {"code": exc.code, "message": exc.message}}
         except ValueError:
             reply = {"error": {"code": -32602, "message": "Invalid session or MCP configuration."}}
+        except acp_mcp.SocketError as exc:
+            print(str(exc), file=sys.stderr, flush=True)
+            reply = {"error": {"code": -32000, "message": str(exc)}}
         except control.ControlError:
             reply = {"error": {"code": -32000, "message": "Session is busy or unavailable."}}
         except Exception:
@@ -337,8 +340,9 @@ class Server:
                 del self.sessions[sid]
         else:
             directory = session.create(cwd, interactive=True, overrides=self.overrides)
-        broker = acp_mcp.Broker(directory, specs)
+        broker = None
         try:
+            broker = acp_mcp.Broker(directory, specs)
             ctl = control.Controller(directory, cwd)
             if ctl.locked_elsewhere():
                 ctl.closed = True
@@ -359,7 +363,11 @@ class Server:
             if "ctl" in locals():
                 ctl.closed = True
                 ctl.suggestions.cancel()
-            broker.close()
+            if broker is not None:
+                broker.close()
+            if not load:
+                with contextlib.suppress(OSError, RuntimeError):
+                    session.purge(directory)
             raise
         return {} if load else {"sessionId": directory.name}
 
@@ -394,15 +402,17 @@ class Stdio:
                 return
 
     def write(self) -> None:
-        fd = sys.stdout.fileno()
-        if os.name == "nt":
-            import _winapi
-            import msvcrt
-            handle = msvcrt.get_osfhandle(fd)
-            _winapi.SetNamedPipeHandleState(handle, 1, None, None)  # PIPE_NOWAIT
-        else:
-            os.set_blocking(fd, False)
         try:
+            fd = sys.stdout.fileno()
+            if os.name == "nt":
+                import _winapi
+                import msvcrt
+                handle = msvcrt.get_osfhandle(fd)
+                pipe = _winapi.GetFileType(handle) == 3
+                if pipe:
+                    _winapi.SetNamedPipeHandleState(handle, 1, None, None)  # PIPE_NOWAIT
+            else:
+                os.set_blocking(fd, False)
             while not self.stopped.is_set():
                 try:
                     data = memoryview(self.queue.get(timeout=.1))
@@ -417,10 +427,15 @@ class Stdio:
                         break
                     if os.name == "nt":
                         # A non-blocking byte pipe may accept only a prefix or return success with zero bytes.
-                        written, _ = _winapi.WriteFile(handle, data[:4096])
-                        data = data[written:]
-                        if not written:
-                            self.stopped.wait(.01)
+                        if pipe:
+                            written, _ = _winapi.WriteFile(handle, data[:4096])
+                        else:
+                            written = os.write(fd, data)
+                        if written:
+                            data = data[written:]
+                            deadline = time.monotonic() + self.STALL_S
+                        else:
+                            self.stopped.wait(.001)
                     elif select.select([], [fd], [], .1)[1]:
                         try:
                             data = data[os.write(fd, data):]
@@ -448,8 +463,9 @@ def run(overrides: dict[str, Any] | None = None) -> int:
             import _winapi
             import msvcrt
             handle = msvcrt.get_osfhandle(fd)
+            pipe = _winapi.GetFileType(handle) == 3
         while not wire.stopped.is_set():
-            if os.name == "nt":
+            if os.name == "nt" and pipe:
                 try:
                     available, _ = _winapi.PeekNamedPipe(handle, 0)
                 except BrokenPipeError:
@@ -457,7 +473,7 @@ def run(overrides: dict[str, Any] | None = None) -> int:
                 if not available:
                     wire.stopped.wait(.02)
                     continue
-            elif not select.select([fd], [], [], .1)[0]:
+            elif os.name != "nt" and not select.select([fd], [], [], .1)[0]:
                 continue
             chunk = os.read(fd, 65536)
             if not chunk:
@@ -478,6 +494,6 @@ def run(overrides: dict[str, Any] | None = None) -> int:
         with contextlib.suppress(KeyboardInterrupt):
             server.close()
         wire.done.set()
-        wire.thread.join(6)
+        wire.thread.join(None if os.name == "nt" else 6)
         signal.signal(signal.SIGTERM, previous)
     return 0

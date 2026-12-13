@@ -824,6 +824,9 @@ class Controller:
             self.emit({"type": "shell_start", "command": command})
             rc, output = inputs.run_shell(command, self.cwd, int(self.agent.cfg.get("tool_output_max_chars") or 40000),
                                           started=started)
+        except OSError as exc:
+            self.emit({"type": "shell", "command": command, "rc": 1, "output": str(exc), "shared": False})
+            raise ControlError(str(exc)) from exc
         finally:
             with self.lock:
                 self.shell_proc = self.shell_cancel = None

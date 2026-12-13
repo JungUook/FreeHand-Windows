@@ -59,8 +59,8 @@ def test_state_survives_server_ports_and_merges_separate_drafts(client, tmp_path
         assert other.request("/api/workbench/state", token=False)[0] == 403
         assert other.request("/api/workbench/state", {"changes": {}}, headers={"Origin": "https://bad.test"})[0] == 403
         assert post(other, "state", changes={"not-a-preference": "x"})[0] == 400
-        if sys.platform != "win32":
-            assert (auth.home() / "workbench.sqlite3").stat().st_mode & 0o777 == 0o600
+        from platform_files import assert_private
+        assert_private(auth.home() / "workbench.sqlite3")
     finally:
         other.close()
     assert post(client, "state", changes={"freehand.drafts": {"a": None}})[0] == 200
@@ -369,13 +369,15 @@ def test_app_inbox_keeps_outcomes_and_usage_is_local(client):
 def test_active_terminal_keeps_its_session_and_workspace(client, tmp_path):
     sid = create(client, True)
     t = post(client, "terminal", sid, action="start")[1]["id"]
+    terminal = client.hub.workbench.terminals[t]
     try:
         assert client.request(f"/api/sessions/{sid}/delete", {})[0] == 409
         assert post(client, "promote", sid, destination=str(tmp_path / "move"), move=True, confirm=True)[0] == 409
         assert client.hub.idle_for() == 0
         assert client.request("/api/ping")[1]["busy"]
     finally:
-        post(client, "terminal", sid, action="close", id=t)
+        assert post(client, "terminal", sid, action="close", id=t)[0] == 200
+    wait_until(lambda: terminal.process.poll() is not None, timeout=5, what="closed terminal to exit")
     assert client.request(f"/api/sessions/{sid}/delete", {})[0] == 200
 
 

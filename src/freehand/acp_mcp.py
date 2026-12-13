@@ -21,7 +21,7 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from freehand import mcp, session
-from freehand.local_socket import LocalSocket
+from freehand.local_socket import LocalSocket, socket_parent
 from freehand.runtime import filelock as fcntl, shellenv
 
 MAX_BYTES = 16 * 1024 * 1024
@@ -219,6 +219,23 @@ class Slot:
             self.lock.release()
 
 
+class SocketError(OSError):
+    pass
+
+
+def socket_directory():
+    parent = socket_parent()
+    # The marker cannot be unlinked while the broker holds it open on Windows. Never remove unrelated temp data.
+    for folder in parent.glob("fh-acp-*"):
+        with contextlib.suppress(OSError):
+            if folder.resolve().parent != parent.resolve() or folder.is_symlink():
+                continue
+            (folder / ".freehand-acp").unlink()
+            (folder / "mcp.sock").unlink(missing_ok=True)
+            folder.rmdir()
+    return Path(tempfile.mkdtemp(prefix="fh-acp-", dir=parent))
+
+
 class Broker:
     def __init__(self, directory: Path, specs: dict[str, dict[str, Any]]):
         self.directory = directory
@@ -234,14 +251,20 @@ class Broker:
         self.epoch = 0
         self.capacity = threading.BoundedSemaphore(32)
         self.slots = {name: Slot(name, spec) for name, spec in specs.items()}
+        self.guard_file = None
         self.root: Path | None = None
         self.sock: socket.socket | None = None
         try:
             old = binding(directory, reconnect=True) or {}
-            self.root = Path(tempfile.mkdtemp(prefix="fh-", dir=None if os.name == "nt" else "/tmp"))
-            self.path = self.root / "mcp.sock"
-            self.sock = LocalSocket()
-            self.sock.bind(str(self.path))
+            try:
+                self.root = socket_directory() if os.name == "nt" else Path(tempfile.mkdtemp(prefix="fh-", dir="/tmp"))
+                if os.name == "nt":
+                    self.guard_file = (self.root / ".freehand-acp").open("xb")
+                self.path = self.root / "mcp.sock"
+                self.sock = LocalSocket()
+                self.sock.bind(str(self.path))
+            except OSError as exc:
+                raise SocketError(f"Could not open the local MCP socket: {exc}") from exc
             self.sock.listen(16)
             self.sock.settimeout(.1)
             removed = sorted(set(old.get("names", []) + old.get("removed", [])) - specs.keys())
@@ -256,6 +279,8 @@ class Broker:
         except Exception:
             if self.sock:
                 self.sock.close()
+            if self.guard_file:
+                self.guard_file.close()
             if self.root:
                 shutil.rmtree(self.root)
             self.lease.close()
@@ -306,6 +331,8 @@ class Broker:
         for slot in self.slots.values():
             slot.stop()
         self.thread.join(1)
+        if self.guard_file:
+            self.guard_file.close()
         shutil.rmtree(self.root)
         self.lease.close()
 

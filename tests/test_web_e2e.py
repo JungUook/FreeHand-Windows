@@ -925,11 +925,15 @@ def test_web_e2e_a_failed_turn_is_tried_again_with_the_same_message(tmp_path, is
 
     class Srv:
         url = f"http://127.0.0.1:{fake.server_address[1]}"
-    httpd = _serve_page(tmp_path, Srv, chrome_page)
+    project = tmp_path / "project"
+    project.mkdir()  # Keep the test's own session and lock files outside the rewind snapshot.
+    httpd = _serve_page(project, Srv, chrome_page)
     try:
         _type(chrome_page, "count the files")
         _press(chrome_page, "Enter", 13)
-        chrome_page.wait_for("Boolean(document.querySelector('.receipt.err .again'))", timeout=20)
+        # The receipt can arrive before the idle state. Try again refuses to rewind a busy session.
+        chrome_page.wait_for("view.state && !atWork(view.state) && "
+                             "Boolean(document.querySelector('.receipt.err .again'))", timeout=20)
         _type(chrome_page, "a draft")
         chrome_page.eval("document.querySelector('.receipt.err .again').click()")
         chrome_page.wait_for("document.body.innerText.includes('fine')", timeout=20)

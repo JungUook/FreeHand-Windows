@@ -17,6 +17,7 @@ import importlib.util
 import json
 import os
 import secrets
+import sys
 import threading
 import time
 import urllib.error
@@ -53,6 +54,14 @@ TERMINAL_REFRESH_ERRORS = {"invalid_grant", "invalid_refresh_token", "token_expi
                            "refresh_token_invalidated", "refresh_token_reused"}
 
 
+class LocalServer(ThreadingHTTPServer):
+    # On Windows SO_REUSEADDR can admit a second live listener on the same port.
+    if os.name == "nt":
+        allow_reuse_address = False
+        # Chrome opens six connections while loading scripts. Winsock can drop the sixth with the default backlog.
+        request_queue_size = 64
+
+
 class AuthError(Exception):
     """A sign-in or refresh problem; temporary unless it is a NeedLogin."""
 
@@ -64,20 +73,30 @@ class NeedLogin(AuthError):
 _PRIVATE_HOMES: set[str] = set()
 
 
+def home_warning(path: Path) -> str:
+    if os.name == "nt" and not fcntl.private_access(path, writes_only=True):
+        return ("FREEHAND_HOME may be writable by other accounts. Hooks, MCP servers and project trust "
+                "from config.json are disabled. Choose a private folder.")
+    return ""
+
+
 def home() -> Path:
     """$FREEHAND_HOME (default ~/.freehand), kept private to its owner (0700) like ~/.ssh.
 
     Everything under it (sessions, transcripts, traces, snapshots, logs) is written with the default umask, so the
     directory itself is what keeps other local accounts out. A home created or left wider by an older version is
-    tightened the first time this process uses it."""
+    tightened on POSIX. On Windows, leave existing ACLs intact and distrust settings in shared folders."""
     path = Path(os.environ.get("FREEHAND_HOME") or (Path.home() / ".freehand"))
     key = str(path)
     if key not in _PRIVATE_HOMES:
         _PRIVATE_HOMES.add(key)
         with contextlib.suppress(OSError):
-            path.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fcntl.private_directory(path)
             if os.name != "nt" and path.stat().st_mode & 0o077 and path.stat().st_uid == os.getuid():
                 path.chmod(0o700)
+        warning = home_warning(path)
+        if warning:
+            print("Warning:", warning, file=sys.stderr)
     return path
 
 
@@ -308,11 +327,11 @@ class _Callback:
                 cb.done.set()
 
         try:
-            self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+            self.server = LocalServer(("127.0.0.1", port), Handler)
         except OSError:
             if port == 0:
                 raise
-            self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)   # only the port may vary
+            self.server = LocalServer(("127.0.0.1", 0), Handler)   # only the port may vary
         self.server.daemon_threads = True
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()

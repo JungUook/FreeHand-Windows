@@ -627,6 +627,9 @@ def editor_command(path: str, text: str) -> list[str]:
         argv.append(f"+{line},{col}")
     elif name in ("emacs", "emacsclient", "micro"):
         argv.append(f"+{line}:{col}")
+    if os.name == "nt":
+        from freehand.windows_tools import server_command
+        return server_command([*argv, path])
     return argv + [path]
 
 
@@ -864,11 +867,19 @@ class InputArea:
         fd, path = tempfile.mkstemp(prefix="freehand-", suffix=".md")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
-        argv = editor_command(path, text)
+        try:
+            argv = editor_command(path, text)
+        except (OSError, ValueError) as exc:
+            os.unlink(path)
+            self.flash(f"Could not launch editor: {exc}", 4.0)
+            return
         out = self.app.output
 
         def run() -> int | None:
             try:
+                if os.name == "nt":
+                    from freehand.windows_tools import command_line, helper_env
+                    return subprocess.call(command_line(argv), env=helper_env())
                 return subprocess.call(argv)
             except OSError:
                 return None

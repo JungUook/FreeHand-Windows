@@ -543,7 +543,11 @@ class Workbench:
               "This workspace is still owned by sessions (including Trash). Restore or remove them first.",
                     409)
             self.idle_folder(path, terminals=True)
-            shutil.rmtree(path)
+            from freehand.fileops import discard
+            try:
+                discard(path)
+            except (OSError, RuntimeError) as exc:
+                raise WorkbenchError(str(exc), 409) from exc
             return {"ok": True}
         if action == "purge":
             name = data.get("id")
@@ -551,7 +555,10 @@ class Workbench:
             require(data.get("confirm") == name, "Type the session ID to permanently delete it.")
             path = inside(auth.home() / "trash", name)
             require((path / "session.json").is_file(), "Not a session.")
-            shutil.rmtree(path)
+            try:
+                session.purge(path)
+            except (OSError, RuntimeError) as exc:
+                raise WorkbenchError(str(exc), 409) from exc
             return {"ok": True}
         if action == "endpoint-key":
             name, key = data.get("name"), data.get("key")

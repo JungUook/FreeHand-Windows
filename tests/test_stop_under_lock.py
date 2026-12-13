@@ -124,7 +124,7 @@ def test_output_is_not_shared_into_a_turn_another_window_is_running(tmp_path):
     app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path,
                          console=Console(file=output, width=160, force_terminal=False))
     for d in (c.dir, app.dir):
-        (d / ".state").mkdir(exist_ok=True)
+        fcntl.session_path(d).parent.mkdir(parents=True, exist_ok=True)
     with open(fcntl.session_path(c.dir), "a+") as web, open(fcntl.session_path(app.dir), "a+") as tty:
         fcntl.flock(web, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fcntl.flock(tty, fcntl.LOCK_EX | fcntl.LOCK_NB)

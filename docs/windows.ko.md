@@ -11,9 +11,9 @@ CLI, 브라우저, 데스크톱은 Windows에서 직접 실행됩니다. WSL 없
 
 Git for Windows가 설치된 PC에서 다음 중 한 가지 방법으로 시작하세요.
 
-- 빌드한 PC에서는 `desktop\dist\win-unpacked\Freehand.exe`를 바로 실행합니다. 같은 폴더의 파일도 모두 필요합니다.
-- 설치하려면 `desktop\dist\Freehand-0.1.5-windows-x64.exe`를 실행합니다. 로컬 빌드라서 게시자 서명이 없습니다.
-- 다른 폴더로 옮길 때는 `desktop\dist\Freehand-0.1.5-windows-x64.zip`을 모두 풀고 `Freehand.exe`를 실행합니다.
+- 빌드 직후에는 `desktop\dist\win-unpacked\Freehand Local.exe`를 바로 실행합니다. 같은 폴더의 파일도 모두 필요합니다.
+- 설치하려면 `desktop\dist\Freehand-Local-0.1.5-windows-x64.exe`를 실행합니다. 로컬 빌드라서 게시자 서명이 없습니다.
+- 다른 폴더로 옮길 때는 `desktop\dist\Freehand-Local-0.1.5-windows-x64.zip`을 모두 풀고 `Freehand Local.exe`를 실행합니다.
 
 앱에는 전용 Python 런타임과 CLI가 들어 있습니다. 처음 열면 사용할 서비스에 로그인하고 작업 폴더를 선택하세요.
 모델이 호출하는 Python, Node.js 등 개발 도구는 프로젝트에 맞게 별도로 설치해야 합니다.
@@ -68,6 +68,11 @@ freehand
   Windows 실행 파일을 드라이브 절대 경로로 직접 지정하는 방식도 지원합니다.
 - 한글 출력은 UTF-8을 우선하고, 해석되지 않는 줄은 Windows OEM 코드 페이지로 읽습니다.
   한 줄에 여러 인코딩이 섞이는 도구는 도구 자체의 UTF-8 출력 옵션을 권장합니다.
+- Git Bash를 통하지 않고 Windows 프로그램에서 `python3`를 부르면 Microsoft Store 별칭으로 연결될 수 있습니다.
+  이때는 설치된 `python.exe`의 전체 경로를 사용하세요.
+- 다른 계정이 쓸 수 있는 홈에서는 시작할 때 경고하고 설정 파일의 훅, 프로젝트 신뢰 기록, MCP 서버를 사용하지 않습니다.
+  기존 폴더의 접근 권한은 유지됩니다. 개인 전용 폴더를 홈으로 지정하세요.
+- 복잡한 배치 실행기에 특수문자를 넘길 수 없다는 안내가 나오면 실행 파일과 인수를 직접 지정하세요.
 - Git Bash에 없는 Linux 전용 실행 파일과 Linux 컨테이너 벤치마크에는 해당 도구나 컨테이너 환경이 별도로 필요합니다.
 
 ## 소스에서 설치하고 다시 빌드하기
@@ -76,23 +81,34 @@ Git for Windows와 uv를 준비하세요. 데스크톱을 빌드할 때는 Node.
 이 브랜치의 저장소 루트에서 PowerShell로 실행합니다.
 
 ```powershell
-.\install.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
+실행 정책 예외는 이 PowerShell 프로세스에만 적용됩니다.
 스크립트는 Python 3.12 환경과 선택 의존성을 준비하고 이 소스 폴더를 사용자 CLI에 연결합니다.
 사용자 PATH도 갱신합니다. 새 PowerShell에서 `Get-Command freehand`로 위치를 확인하세요.
-소스 폴더를 옮기거나 삭제하면 CLI 연결이 끊어집니다. 이전 연결은 `uv tool uninstall freehand`로 해제할 수 있습니다.
+소스 폴더를 옮기거나 삭제하면 CLI 연결이 끊어집니다.
+이전 연결은 `uv tool uninstall freehand-ai`로 해제할 수 있습니다.
 
-설치 파일과 ZIP까지 필요하면 `.\install.ps1 -Desktop`을 실행합니다.
+설치 파일과 ZIP까지 필요하면 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Desktop`을 실행합니다.
 앱과 해당 백그라운드 서버가 종료되어 있어야 이전 빌드 파일을 덮어쓸 수 있습니다.
+작업을 마치고 내장 터미널을 닫은 뒤 앱에서 **File → Stop Local Service and Quit**을 선택하세요.
+앱을 이미 닫았다면 같은 Freehand 홈을 사용하는 PowerShell에서 `freehand web --stop`을 실행합니다.
+전경에서 직접 띄운 웹 서버는 해당 콘솔에서 Ctrl+C로 종료합니다.
+
+Windows 앱은 **Freehand Local**로 등록됩니다. 게시자는 **Freehand Local Build**, 앱 ID는 `local.freehand.windows`입니다.
+기존 로컬 포트를 사용했다면 새 앱을 확인한 뒤 Windows 설정의 설치된 앱에서 기존 Freehand 항목만 제거하세요.
+세션과 인증 정보를 보존하려면 Freehand 홈과 앱 데이터는 그대로 두세요.
+설치한 앱은 시작 메뉴에서 **Freehand Local**을 검색해 실행하세요.
 Windows 버전은 수동으로 업데이트합니다. 포팅 변경을 유지한 채 소스를 갱신한 후 다시 빌드하세요.
 
 ## 개발자 검증
 
-[Windows 포트 검토 및 검증 기록](windows-review.ko.md)에서 수정 항목과 전체 검사 범위를 확인할 수 있습니다.
+[기존 검증 기록](windows-review.ko.md)과 [추가 검토 결과](windows-review-5.ko.md)에서 수정 항목과 검사 범위를 확인하세요.
 
 저장소 루트에서 다음 명령으로 한글 경로, 긴 명령, 하위 프로세스 정리, 대화 재개, HTML 내보내기,
-ConPTY와 로컬 서버를 검사할 수 있습니다. 테스트는 로컬 모의 응답을 사용합니다.
+ConPTY와 로컬 서버를 검사할 수 있습니다. 한글 스크립트 검사에는 PATH에서 실행 가능한 `python`이 필요합니다.
+테스트는 로컬 모의 응답을 사용합니다.
 
 ```powershell
 $env:PYTHONUTF8 = '1'

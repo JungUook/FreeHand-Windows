@@ -14,4 +14,15 @@ try {
   assert.throws(() => recovery.save(file, { credentials: "forbidden" }));
   // Windows grants access via the profile directory ACL. Mode bits only report the read-only attribute.
   if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  else {
+    const acl = require("node:child_process").execFileSync("powershell.exe", ["-NoProfile", "-Command",
+      "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;" +
+      "[IO.File]::GetAccessControl($env:FH_FILE).GetAccessRules($true,$true," +
+      "[Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value }"],
+      { encoding: "ascii", env: { ...process.env, FH_FILE: file } });
+    const [user, ...grants] = acl.trim().split(/\r?\n/);
+    assert.ok(grants.includes(user) || grants.includes("S-1-3-4"));
+    assert.ok(grants.every(sid => [user, "S-1-3-4", "S-1-5-18", "S-1-5-32-544"].includes(sid)));
+  }
+  console.log("ok");
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

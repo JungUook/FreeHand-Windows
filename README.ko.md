@@ -56,8 +56,9 @@ DeepSeek Harness와 비교한 결과, 실행한 모든 설정에서 가장 높�
 ## 설치
 
 **이 브랜치는 Windows x64용 로컬 포팅 버전입니다.** Git for Windows와 uv를 설치한 뒤 저장소 루트에서
-PowerShell로 `.\install.ps1`을 실행합니다. 데스크톱 설치 파일까지 빌드하려면 Node.js 22.12 이상을 설치하고
-`.\install.ps1 -Desktop`을 실행하세요. CLI, 웹과 데스크톱 모두 WSL 없이 실행됩니다.
+`powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`을 실행합니다.
+데스크톱 설치 파일을 빌드하려면 Node.js 22.12 이상을 설치하고 명령 끝에 `-Desktop`을 붙입니다.
+CLI, 웹과 데스크톱 모두 WSL 없이 실행됩니다.
 [Windows 설치 및 사용 안내](docs/windows.ko.md)를 참고하세요.
 
 아래 macOS 및 Linux 설치 방법은 원본 배포판용입니다. WSL2에서도 Linux CLI와 웹을 사용할 수 있습니다.

@@ -54,7 +54,8 @@ them well: with weaker models, traditional harnesses still do better ([Results](
 ## Install
 
 **This checkout includes a local Windows x64 port.** Install Git for Windows and uv, then run
-`.\install.ps1` in PowerShell. Add `-Desktop` to build the unsigned installer and ZIP with Node 22.12+.
+`powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1` in PowerShell.
+Add `-Desktop` to build the unsigned installer and ZIP with Node 22.12+.
 See [Windows setup in Korean](docs/windows.ko.md). The upstream install commands below target macOS and Linux.
 
 The CLI and web interface also run in Linux under WSL2.

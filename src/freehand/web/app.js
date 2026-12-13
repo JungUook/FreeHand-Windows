@@ -6358,8 +6358,9 @@ window.addEventListener("hashchange", () => {
       // Navigation may still be loading; startup must not cancel the person's selection.
     } else if (wanted) await openSession(wanted).catch(missing); else clearSession(true);
     // The overview makes the controls usable; a slow settings response must not reset them afterwards.
-    const initialNotify = (await api(withCwd("/api/settings")).catch(() => ({ values: {} }))).values.notify;
-    if (view.notify === undefined) view.notify = initialNotify;
+    const initialSettings = await api(withCwd("/api/settings")).catch(() => ({ values: {} }));
+    if (initialSettings.home_warning) notice(initialSettings.home_warning);
+    if (view.notify === undefined) view.notify = initialSettings.values.notify;
   } catch (err) {
     notice(err.message);
   }

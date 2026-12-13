@@ -27,12 +27,18 @@ def test_git_bash_unicode_script_and_workdir(tmp_path):
 
 
 def test_cancel_kills_background_descendants(tmp_path):
-    proc = shellenv.bash("(sleep 2; touch survived) & echo ready; wait", tmp_path, subprocess.PIPE)
-    assert proc.stdout.readline().strip() == b"ready"
-    inputs.stop_shell(proc)
+    from repl_driver import wait_until
+    beat = tmp_path / "heartbeat"
+    command = "(for i in {1..50}; do echo x >> heartbeat; sleep .2; done) & wait"
+    proc = shellenv.bash(command, tmp_path, subprocess.PIPE)
+    try:
+        wait_until(lambda: beat.exists() and beat.stat().st_size >= 4)
+    finally:
+        inputs.stop_shell(proc)
     assert proc.poll() is not None
-    time.sleep(2.3)
-    assert not (tmp_path / "survived").exists()
+    size = beat.stat().st_size
+    time.sleep(1)
+    assert size == beat.stat().st_size
 
 
 def test_private_data_and_line_endings(tmp_path, isolated_home):
@@ -122,7 +128,9 @@ def test_native_cli_through_conpty(tmp_path):
 
 def test_private_home_acl(isolated_home):
     from freehand.runtime import auth
-    # mkdir(0700) on supported CPython restricts new directories to the owner, system and administrators.
+    from platform_files import grant_users
+    grant_users(isolated_home.parent)
+    assert not auth.fcntl.private_access(isolated_home.parent, writes_only=True)
     assert auth.home() == isolated_home
     script = ("$acl = [IO.Directory]::GetAccessControl($env:FREEHAND_HOME); "
               "$acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]) | "

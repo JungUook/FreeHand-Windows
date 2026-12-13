@@ -62,6 +62,13 @@ def find_npm() -> str | None:
     return str(beside) if beside and os.access(beside, os.X_OK) else None
 
 
+def _helper_options(program: str) -> dict[str, Any]:
+    if os.name != "nt":
+        return {}
+    from freehand.windows_tools import helper_env
+    return {"env": helper_env(), "cwd": Path(program).resolve().parent, "creationflags": subprocess.CREATE_NO_WINDOW}
+
+
 def install_codex() -> dict[str, Any]:
     """Install the Codex CLI with npm, as the person asked with the page's button. The command is fixed: nothing the
     page sends becomes part of it."""
@@ -70,7 +77,8 @@ def install_codex() -> dict[str, Any]:
         return {"ok": False, "detail": "npm was not found. Install Node.js first, then try again."}
     try:
         done = subprocess.run([npm, *CODEX_INSTALL.split()[1:]], capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=INSTALL_TIMEOUT_S, stdin=subprocess.DEVNULL)
+                              errors="replace", timeout=INSTALL_TIMEOUT_S, stdin=subprocess.DEVNULL,
+                              **_helper_options(npm))
     except subprocess.TimeoutExpired:
         return {"ok": False, "detail": "The installation did not finish in time."}
     except OSError as exc:
@@ -82,7 +90,7 @@ def install_codex() -> dict[str, Any]:
 def _rpc(command: list[str], calls: list[tuple[str, dict[str, Any] | None]], timeout: float) -> list[dict[str, Any]]:
     """Run an app server over standard input and output (a JSON object a line) and return the reply to each call."""
     proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            text=True, encoding="utf-8")
+                            text=True, encoding="utf-8", **_helper_options(command[0]))
     timer = threading.Timer(timeout, proc.kill)         # a server that never answers must not hold the request
     timer.start()
     try:

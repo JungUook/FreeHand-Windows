@@ -165,7 +165,15 @@ def decode_output(data: bytes) -> str:
         try:
             lines.append(line.decode("utf-8"))
         except UnicodeDecodeError:
-            lines.append(line.decode("oem", "replace"))
+            text = line.decode("utf-8", "replace")
+            try:
+                native = line.decode("oem")
+            except UnicodeDecodeError:
+                native = text
+            # CP949 pairs can form an accidental two-byte UTF-8 sequence between invalid lead/trail bytes.
+            valid = [ord(c) for c in text if not c.isascii() and c != "\ufffd"]
+            ambiguous = len(valid) == 1 and valid[0] < 0x800 and text.count("\ufffd") >= 2
+            lines.append(text if valid and not ambiguous else native)
     return "".join(lines)
 
 
@@ -191,9 +199,10 @@ def bash(command: str, cwd: Any, stdout: Any, env: dict[str, str] | None = None,
         shim = bash_path(Path(__file__).resolve().parent / "bin")
         # MSYS reparses backslashes and can silently truncate a long argument at ~8K. A private, delete-on-close
         # handle transports the bytes instead. Keep stdin empty for commands and $0/line numbers as in bash -c.
+        # Ordinary tools such as rg check the type of stdin. Hooks get only the JSON tail, never the command.
         bootstrap = ('if ! type -P python3 >/dev/null || [[ $(type -P python3) == */WindowsApps/* ]]; then '
                      'export PATH="$1:$PATH"; fi; shift; IFS= read -r -d "" _fh_command <&9 || :; '
-                     'exec 0<&9 9<&-; eval "$_fh_command"')
+                     'exec 0' + ('< <(cat <&9)' if input_data else '</dev/null') + ' 9<&-; eval "$_fh_command"')
         # A profile may read stdin. Reserve a descriptor before starting the login shell and leave stdin at EOF.
         if login:
             argv = [shell, "-c", 'exec "$BASH" -lc "$1" bash "$2" 9<&0 </dev/null', "bash", bootstrap, shim]
