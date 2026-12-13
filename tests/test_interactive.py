@@ -114,25 +114,50 @@ def process_alive(pid):
 
 
 def test_ctrl_c_during_a_command_kills_its_process_group(tmp_path):
-    srv = FakeResponses([[call("bash", 1, command="echo $$ > pid; sleep 30")]])
+    command = "echo $$ > pid; sleep 30"
+    if os.name == "nt":
+        command = "echo $$ > pid; sleep 30 & echo $! > child; : > ready; wait"
+    srv = FakeResponses([[call("bash", 1, command=command)]])
+    watcher = None
     try:
         h = make_session(tmp_path, srv.url)
         agent = load_runtime(h).Agent(h)
         agent.start()
         if os.name == "nt":
-            # os.kill with SIGINT terminates the process on Windows. Interrupt Python's main thread.
             import _thread
-            threading.Timer(1.5, _thread.interrupt_main).start()
+            from freehand.runtime import winprocess
+            finished = threading.Event()
+            running = []
+
+            def interrupt_when_ready():
+                # A fixed timer can fire before Git Bash has even written its PID on a busy machine.
+                while not finished.wait(.02):
+                    proc = agent._proc
+                    if proc is not None and (tmp_path / "work" / "ready").is_file():
+                        running.append(proc)
+                        _thread.interrupt_main()
+                        return
+
+            watcher = threading.Thread(target=interrupt_when_ready)
+            watcher.start()
         else:
             threading.Timer(1.5, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
         with pytest.raises(KeyboardInterrupt):
             agent.submit("sleep")
     finally:
+        if watcher is not None:
+            finished.set()
+            watcher.join()
         srv.close()
     pid = int((tmp_path / "work" / "pid").read_text())
     time.sleep(0.2)
-    alive = process_alive(pid)
-    assert not alive
+    assert not process_alive(pid)
+    if os.name == "nt":
+        proc, = running
+        assert agent._proc is None
+        assert proc.returncode is not None
+        assert not winprocess._members(proc._freehand_job)
+        assert not process_alive(int((tmp_path / "work" / "child").read_text()))
 
 
 def test_reasoning_items_rejected_after_a_model_switch_are_dropped(tmp_path):

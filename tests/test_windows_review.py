@@ -627,3 +627,58 @@ def test_cached_login_retains_native_temp_for_home_relative_hooks(tmp_path, monk
         assert denial == "active"
         assert json.loads((tmp_path / "payload.json").read_bytes()) == {"event": "pre_bash", "turn": number}
     assert (home / "logins").read_text().splitlines() == ["loaded"]
+
+
+def test_ctrl_c_at_command_registration_stops_the_whole_job(tmp_path, monkeypatch):
+    from freehand.runtime import winprocess
+    from freehand.runtime.agent import Agent
+    from repl_driver import wait_until
+
+    agent = Agent(tmp_path / "agent")
+    agent.cfg["workdir"] = str(tmp_path)
+    is_cancelled = agent._cancel.is_set
+    launched = []
+
+    def interrupt_during_registration():
+        proc = agent._proc
+        if proc is None:
+            return is_cancelled()
+        launched.append(proc)
+        wait_until(lambda: (tmp_path / "child").is_file(), what="the background command")
+        assert len(winprocess._members(proc._freehand_job)) >= 2
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(agent._cancel, "is_set", interrupt_during_registration)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            agent.tool_bash({"command": "sleep 30 & echo $! > child; wait"}, 1)
+        proc, = launched
+        assert agent._proc is None
+        assert proc.poll() is not None
+        assert not winprocess._members(proc._freehand_job)
+    finally:
+        for proc in launched:
+            if winprocess._members(proc._freehand_job):
+                shellenv.kill_group(proc)
+                proc.wait(timeout=5)
+
+
+def test_ctrl_c_while_attaching_job_cleanup_leaves_no_command(tmp_path, monkeypatch):
+    from freehand.runtime import winprocess
+
+    started = []
+
+    def interrupt(proc, *args):
+        started.append(proc)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(winprocess, "weakref", SimpleNamespace(finalize=interrupt))
+    with pytest.raises(KeyboardInterrupt):
+        winprocess.launch([sys.executable, "-c", "import time; time.sleep(30)"], cwd=tmp_path)
+    proc, = started
+    try:
+        assert proc.returncode is not None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)

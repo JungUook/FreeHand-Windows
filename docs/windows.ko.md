@@ -118,8 +118,8 @@ Windows 버전은 수동으로 업데이트합니다. 포팅 변경을 유지한
 ## 개발자 검증
 
 [기존 검증 기록](windows-review.ko.md), [추가 검토 결과](windows-review-5.ko.md),
-[9차 검토 결과](windows-review-9.ko.md), [11차 검토 결과](windows-review-11.ko.md)에서
-수정 항목과 검사 범위를 확인하세요.
+[9차 검토 결과](windows-review-9.ko.md), [11차 검토 결과](windows-review-11.ko.md),
+[Ctrl+C 중단과 병렬 검증 결과](windows-ctrl-c.ko.md)에서 수정 항목과 검사 범위를 확인하세요.
 
 저장소 루트에서 다음 명령으로 한글 경로, 긴 명령, 하위 프로세스 정리, 대화 재개, HTML 내보내기,
 ConPTY와 로컬 서버를 검사할 수 있습니다. 한글 스크립트 검사에는 PATH에서 실행 가능한 `python`이 필요합니다.

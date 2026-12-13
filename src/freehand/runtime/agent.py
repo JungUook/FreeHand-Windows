@@ -1528,35 +1528,35 @@ class Agent:
         with open(outfile, "wb") as f:
             f.write(f"$ {cmd}\n".encode())
             f.flush()
-            try:
-                p = _shellenv.bash(cmd, cwd, f, env)
-            except OSError as exc:
-                return f"bash: {exc}"
-            with self._cancel_lock:
-                self._proc = p
-                cancelled = self._cancel.is_set()
-            if cancelled:
-                try:
-                    _shellenv.kill_group(p)
-                except (ProcessLookupError, PermissionError):
-                    pass
+            p = None
             killed = False
             try:
-                rc = _shellenv.wait(p, timeout)
-            except KeyboardInterrupt:          # the person interrupted: the command's own session never sees Ctrl-C
                 try:
-                    _shellenv.kill_group(p)
-                except ProcessLookupError:
-                    pass
-                p.wait()
-                raise
-            except subprocess.TimeoutExpired:
-                killed = True
+                    p = _shellenv.bash(cmd, cwd, f, env)
+                except OSError as exc:
+                    return f"bash: {exc}"
+                # Ctrl+C can arrive while publishing the process, before the first wait.
+                with self._cancel_lock:
+                    self._proc = p
+                    cancelled = self._cancel.is_set()
+                if cancelled:
+                    try:
+                        _shellenv.kill_group(p)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                rc = _shellenv.wait(p, timeout)
+            except (KeyboardInterrupt, subprocess.TimeoutExpired) as exc:
+                if p is None:
+                    raise
+                # The command runs in its own group and never sees the terminal's Ctrl+C.
                 try:
                     _shellenv.kill_group(p)
                 except ProcessLookupError:
                     pass
                 rc = p.wait()
+                if isinstance(exc, KeyboardInterrupt):
+                    raise
+                killed = True
             finally:
                 with self._cancel_lock:
                     self._proc = None

@@ -1,6 +1,7 @@
 """Windows process groups for commands. A normal exit deliberately leaves background jobs running."""
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import logging
 import nt
@@ -98,7 +99,9 @@ def launch(argv: list[str], **kwargs: Any) -> subprocess.Popen:
     job = wintypes.HANDLE(kernel.CreateJobObjectW(None, None))
     if not job:
         raise ctypes.WinError(ctypes.get_last_error())
-    proc = services = None
+    handles = contextlib.ExitStack()
+    handles.callback(kernel.CloseHandle, job)
+    proc = None
     try:
         set_limits(job, running=True)
         # MCP registers its daemon in a nested job. Membership follows its children even after reparenting.
@@ -106,26 +109,27 @@ def launch(argv: list[str], **kwargs: Any) -> subprocess.Popen:
         services = wintypes.HANDLE(kernel.CreateJobObjectW(None, name))
         if not services:
             raise ctypes.WinError(ctypes.get_last_error())
+        handles.callback(kernel.CloseHandle, services)
         env = kwargs.get("env")
         kwargs["env"] = {**(os.environ if env is None else env), DAEMON_JOB: name}
         # CREATE_SUSPENDED | CREATE_NO_WINDOW prevents races and flashing console windows from desktop commands.
         proc = Command(argv, creationflags=4 | subprocess.CREATE_NO_WINDOW, **kwargs)
         if not kernel.AssignProcessToJobObject(job, wintypes.HANDLE(int(proc._handle))):
             raise ctypes.WinError(ctypes.get_last_error())
+        # Arm cleanup before resuming. Ctrl+C can also interrupt the handoff to the caller.
+        proc._freehand_job = job
+        proc._services = services
+        weakref.finalize(proc, handles.close)
         resume(proc.pid)
+        return proc
     except BaseException:
-        if services:
-            kernel.CloseHandle(services)
-        kernel.CloseHandle(job)
+        # ExitStack.close is idempotent if the finalizer was already installed.
+        handles.close()
         if proc is not None:
+            proc._freehand_job = proc._services = None
             proc.kill()
             proc.wait()
         raise
-    proc._freehand_job = job
-    proc._services = services
-    weakref.finalize(proc, kernel.CloseHandle, services)
-    weakref.finalize(proc, kernel.CloseHandle, job)
-    return proc
 
 
 def start_service(argv: list[str], **kwargs: Any) -> subprocess.Popen:
