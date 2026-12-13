@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from rich.console import Console
 from rich.text import Text
@@ -308,3 +309,14 @@ def test_a_model_name_the_service_does_not_list_is_asked_about_not_saved(tmp_pat
         drv.quit()
     finally:
         srv.close()
+
+
+def test_context_editor_preserves_posix_arguments(monkeypatch):
+    from types import SimpleNamespace
+    from freehand import ui
+    settings = {}
+    monkeypatch.setattr(ui, "os", SimpleNamespace(name="posix", environ=settings))
+    path = Path("transcript.json")
+    assert ui.context_editor(path) == ["vi", str(path)]
+    settings["EDITOR"] = "vim -f"
+    assert ui.context_editor(path) == ["vim", "-f", str(path)]

@@ -17,7 +17,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from freehand import __version__, limits, session, workbench_state
-from freehand.runtime import auth, shellenv
+from freehand.runtime import auth, filelock, shellenv
 from freehand.terminals import Terminal
 
 
@@ -35,7 +35,7 @@ def require(condition: Any, message: str, status: int = 400) -> None:
 
 def read_json(path: Path) -> dict:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = json.loads(filelock.read_text(path))
         return value if isinstance(value, dict) else {}
     except (OSError, ValueError):
         return {}

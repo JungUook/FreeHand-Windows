@@ -160,3 +160,17 @@ def test_preview_service_starts_lazily_and_closes_with_app(client, document):
     client.httpd.shutdown()
     client.httpd.server_close()
     assert service.httpd is None and not service.roots and httpd.socket.fileno() == -1
+
+
+def test_package_link_through_pnpm_store_stays_inside_root(document):
+    from platform_files import link
+    _, folder, data = document
+    base = data["preview_url"].rsplit("/", 1)[0] + "/"
+    store = folder / "node_modules" / ".pnpm" / "lib@1.0" / "node_modules" / "lib"
+    store.mkdir(parents=True)
+    (store / "index.js").write_text("window.lib = 1")
+    (store / ".private.json").write_text("{}")
+    link(folder / "node_modules" / "lib", store)
+    assert fetch(base + "node_modules/lib/index.js")[2] == b"window.lib = 1"
+    assert fetch(base + "node_modules/lib/.private.json")[0] == 404
+    assert fetch(base + "node_modules/.pnpm/lib@1.0/node_modules/lib/index.js")[0] == 404

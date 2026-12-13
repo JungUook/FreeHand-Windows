@@ -32,7 +32,7 @@ MAX_TIMEOUT_S = 120.0
 
 def configured(event: str) -> list[dict[str, Any]]:
     """Hook specs for *event* from user config.json: [{"command": str, "timeout_s": float}, ...]."""
-    raw = session.load_settings().get("hooks")
+    raw = session.load_settings(strict=event == "pre_bash" and os.name == "nt").get("hooks")
     if not isinstance(raw, dict):
         return []
     entries = raw.get(event)
@@ -69,7 +69,10 @@ def _hook_reason(stderr: Any, stdout: Any) -> str:
 
 def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, blocking: bool = False) -> str | None:
     """Run all configured hooks for *event*. When *blocking* is True, the first non-zero exit returns its reason."""
-    specs = configured(event)
+    try:
+        specs = configured(event)
+    except session.SettingsError:
+        return "could not load pre_bash hooks. Check config.json and its permissions."
     if not specs:
         return None
     body = (json.dumps({"event": event, **payload}, ensure_ascii=False) + "\n").encode("utf-8")
@@ -84,12 +87,18 @@ def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, b
                 stdin.seek(0)
                 command = spec["command"]
                 folder = str(cwd) if cwd and cwd.is_dir() else None
-                # Keep explicit native executable paths working. Shell hooks use the same Bash as the commands.
-                native = re.match(r'^\s*"?[a-zA-Z]:[\\/].*?\.exe"?(?:\s|$)', command)
-                if os.name == "nt" and (native or re.search(r'(?:^|\s)"?(?:[A-Za-z]:|\.\.?)\\', command)):
+                native = False
+                if os.name == "nt":
                     from freehand.windows_tools import command_line, server_command, split_command
-                    command = command_line(server_command(split_command(command)))
-                    native = True
+                    args = split_command(command)
+                    # An .exe argument of a shell script does not turn the script into a native command.
+                    native = bool(re.fullmatch(r"[a-z]:[\\/].*\.exe", args[0], re.I))
+                    if not native and Path(args[0]).name == args[0] and not Path(args[0]).suffix:
+                        # Keep bare native tools such as python with a quoted Windows script path working.
+                        native = (any(re.match(r"(?:[a-z]:|\.\.?)\\", arg, re.I) for arg in args[1:])
+                                  and bool(shellenv.which(args[0])))
+                    if native:
+                        command = command_line(server_command(args))
                 if os.name == "nt" and not native:
                     proc = shellenv.bash(command, folder, stdout, input_data=body, stderr=stderr)
                     try:

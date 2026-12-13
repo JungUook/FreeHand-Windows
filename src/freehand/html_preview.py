@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
 from pathlib import Path
 import secrets
 import threading
@@ -17,6 +18,28 @@ TYPES = {".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8"
          ".woff": "font/woff", ".woff2": "font/woff2", ".ttf": "font/ttf", ".otf": "font/otf",
          ".mp4": "video/mp4", ".webm": "video/webm", ".mp3": "audio/mpeg", ".wav": "audio/wav"}
 ASSET_MAX = 30_000_000
+
+
+def _hidden_asset(root: Path, requested: Path, resolved: Path) -> bool:
+    # Preserve the ban on aliases to dotfiles (including Windows short names). A visible package link
+    # may traverse pnpm's virtual store, but never expose the store by its short name or bypass containment.
+    if os.name == "nt":
+        import ctypes
+        # Expand short names on the requested path before following junctions into the package store.
+        buf = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetLongPathNameW(str(requested), buf, len(buf))
+        if not 0 < length < len(buf):
+            return True
+        if any(p.startswith(".") for p in Path(buf.value).relative_to(root).parts):
+            return True
+    parts = resolved.relative_to(root).parts
+    for i, part in enumerate(parts):
+        if part.startswith("."):
+            if (part == ".pnpm" and i > 0 and parts[i - 1] == "node_modules"
+                    and parts[i + 2:i + 3] == ("node_modules",)):
+                continue
+            return True
+    return False
 
 
 class HTMLPreviews:
@@ -90,9 +113,12 @@ class PreviewHandler(BaseHTTPRequestHandler):
                                                     or any(ord(c) < 32 for c in p) for p in relative)):
                 self.respond(404, b"Preview file not found.")
                 return
-            path = root.joinpath(*relative).resolve()
-            # On Windows an 8.3 alias can hide a leading dot. Recheck all components after canonicalization.
-            if (root not in path.parents or any(part.startswith(".") for part in path.relative_to(root).parts)
+            if os.name == "nt" and any(":" in part for part in relative):
+                self.respond(404, b"Preview file not found.")
+                return
+            requested = root.joinpath(*relative)
+            path = requested.resolve()
+            if (root not in path.parents or _hidden_asset(root, requested, path)
                     or path.suffix.lower() not in TYPES or not path.is_file()):
                 self.respond(404, b"Preview file not found.")
                 return

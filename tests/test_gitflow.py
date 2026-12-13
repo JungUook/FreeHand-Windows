@@ -2,6 +2,7 @@
 the person, offline, with no model call."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import subprocess
 
@@ -144,7 +145,9 @@ def test_project_scripts_are_the_persons_and_run_in_a_terminal(client):
     status, saved = post(client, "scripts", None, folder=str(cwd),
                          items=[{"name": "Say hi", "command": "printf 'hi-%s\\n' there", "setup": True}])
     assert status == 200 and saved["items"][0]["setup"] is True
-    assert post(client, "scripts", None, folder="/")[0] == 404                  # only a project of the sidebar
+    # Use a real unlisted folder. A bare slash on Windows must already fail the local path check.
+    assert post(client, "scripts", None, folder=str(cwd.parent))[0] == 404
+    assert post(client, "scripts", None, folder="/")[0] == (403 if os.name == "nt" else 404)
     assert post(client, "scripts", None, folder=str(cwd), items=[{"name": "x", "command": "a\nb"}])[0] == 400
     sid = create(client)
     assert get(client, "scripts", sid)[1]["items"][0]["name"] == "Say hi"

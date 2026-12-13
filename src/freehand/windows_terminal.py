@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import codecs
 import ctypes as ct
+import importlib.util
 import msvcrt
 import os
 import subprocess
@@ -15,6 +16,24 @@ from typing import Callable
 from freehand.runtime import shellenv, winprocess
 
 kernel = ct.WinDLL("kernel32", use_last_error=True)
+
+
+def _console_api():
+    # pywinpty ships the updated ConPTY host beside the package. The inbox host on some Windows
+    # builds drops the high surrogate of a non-BMP input character. Keep the native fallback for older installs.
+    spec = importlib.util.find_spec("winpty")
+    if spec and spec.origin:
+        package = Path(spec.origin).parent
+        if (package / "OpenConsole.exe").is_file():
+            try:
+                lib = ct.WinDLL(str(package / "conpty.dll"), use_last_error=True)
+                return lib.ConptyCreatePseudoConsole, lib.ConptyResizePseudoConsole, lib.ConptyClosePseudoConsole
+            except (OSError, AttributeError):
+                pass
+    return kernel.CreatePseudoConsole, kernel.ResizePseudoConsole, kernel.ClosePseudoConsole
+
+
+_create_console, _resize_console, _close_console = _console_api()
 
 
 class Startup(ct.Structure):
@@ -86,11 +105,11 @@ class Console:
             self.reader, outgoing = os.pipe()
             child.callback(os.close, outgoing)
             rollback.callback(os.close, self.reader)
-            hr = kernel.CreatePseudoConsole(100 | (30 << 16), wt.HANDLE(msvcrt.get_osfhandle(incoming)),
-                                            wt.HANDLE(msvcrt.get_osfhandle(outgoing)), 0, ct.byref(self.console))
+            hr = _create_console(100 | (30 << 16), wt.HANDLE(msvcrt.get_osfhandle(incoming)),
+                                 wt.HANDLE(msvcrt.get_osfhandle(outgoing)), 0, ct.byref(self.console))
             if hr:
                 raise ct.WinError(hr)
-            rollback.callback(kernel.ClosePseudoConsole, self.console)
+            rollback.callback(_close_console, self.console)
             self.job = wt.HANDLE(winprocess.kernel.CreateJobObjectW(None, None))
             check(self.job.value)
             rollback.callback(kernel.CloseHandle, self.job)
@@ -141,7 +160,7 @@ class Console:
     def resize(self, rows: int, cols: int) -> None:
         with self.lock:
             if self.writer is not None:
-                kernel.ResizePseudoConsole(self.console, cols | (rows << 16))
+                _resize_console(self.console, cols | (rows << 16))
 
     def close(self) -> None:
         with self.lock:
@@ -151,7 +170,7 @@ class Console:
             self.writer = None
         # A Git Bash launcher can outlive ClosePseudoConsole during startup and hold the workspace open.
         # Let shells exit normally first. Only a stuck terminal needs the job to stop its descendants.
-        kernel.ClosePseudoConsole(self.console)
+        _close_console(self.console)
         with self.lock:
             try:
                 if self.exit is None:

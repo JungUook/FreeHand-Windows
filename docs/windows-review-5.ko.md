@@ -225,8 +225,9 @@ Pop-Location
 `test_fullscreen.py`와 `test_terminal_startup_cleanup.py`는 POSIX 의사 터미널 전용이다.
 
 코어에서 생략된 23건은 Unix 소켓 6, termios 4, shebang 스크립트 3, POSIX 실행기 3,
-cmd.exe의 백그라운드 동작 차이 2, Harbor 미설치·Git fsmonitor 동작 차이·오프라인 Copilot 런타임 부재·
+기존 백그라운드 훅 검사 2, Harbor 미설치·fsmonitor 표지 경로 오류·오프라인 Copilot 런타임 부재·
 fcntl 미지원·파일 심볼릭 링크 권한 제한이 각 1건이다.
+[9차 검토](windows-review-9.ko.md)에서 Git for Windows의 fsmonitor 실행을 확인하고 훅 검사 3건의 생략 원인을 수정했다.
 브라우저에서는 다른 확장자로 연결하는 파일 심볼릭 링크 권한이 없어 `test_web_preview.py`의 1건을 생략했다.
 Windows에서 새로 건너뛰게 한 기존 테스트는 없다. 기존 홈 복구 검사는 Windows에서도 ACL을 확인하도록 되살렸다.
 

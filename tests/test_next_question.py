@@ -103,6 +103,15 @@ def test_running_request_can_be_cut_and_late_results_are_discarded(tmp_path, mon
     monkeypatch.setattr(Agent, "cancel", cancel)
     monkeypatch.setattr(suggestions, "TIMEOUT_S", 0.1 if timeout else 10)
     manager = suggestions.Suggestions(tmp_path / "suggestion.json", lambda _: None)
+    if timeout:
+        # A slow filesystem can consume the whole 100 ms before an agent exists. Exercise expiry in flight.
+        expire = manager.expire
+
+        def expire_in_flight(stop):
+            started.wait(5)
+            expire(stop)
+
+        monkeypatch.setattr(manager, "expire", expire_in_flight)
     manager.request("one", {"api_base": "http://127.0.0.1:1"}, [])
     try:
         assert started.wait(5)
@@ -226,3 +235,36 @@ def test_reopened_controller_preserves_completed_turn_and_cached_prediction(clie
     finally:
         reopened.closed = True
         reopened.suggestions.cancel()
+
+
+def test_delete_detaches_pending_suggestion_and_restore_succeeds(client, tmp_path, monkeypatch):
+    sid, controller = create(client, tmp_path)
+    started, release, done = threading.Event(), threading.Event(), threading.Event()
+    manager = controller.suggestions
+    original = manager.work
+
+    def credentials(agent, force_refresh=False):
+        started.set()
+        release.wait(10)
+        raise RuntimeError("offline")
+
+    def run(*args):
+        try:
+            original(*args)
+        finally:
+            done.set()
+
+    monkeypatch.setattr(Agent, "credentials", credentials)
+    monkeypatch.setattr(manager, "work", run)
+    manager.request("one", {}, [])
+    try:
+        assert started.wait(5)
+        client.hub.remove(sid)
+    finally:
+        release.set()
+    assert done.wait(5) and not controller.dir.exists()
+    with pytest.raises(FileNotFoundError):
+        manager.save({"turn": "late"})
+    assert not controller.dir.exists()
+    assert client.hub.workbench.post("restore", {"id": sid})["id"] == sid
+    assert (controller.dir / "session.json").is_file()

@@ -84,7 +84,7 @@ def validate(raw: Any, cwd: Path) -> dict[str, dict[str, Any]]:
 
 def metadata(directory: Path) -> dict[str, Any]:
     try:
-        data = json.loads((directory / "session.json").read_text(encoding="utf-8"))
+        data = json.loads(fcntl.read_text(directory / "session.json"))
         if not isinstance(data, dict):
             raise ValueError
         return data

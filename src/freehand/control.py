@@ -234,7 +234,7 @@ class Controller:
         self.mcp_refresh: str | None = None
         self.suggestions = Suggestions(self.dir / ".state" / "suggestion.json", self.publish_suggestion)
         try:
-            marker = json.loads((self.dir / ".state" / "workbench.json").read_text(encoding="utf-8"))
+            marker = json.loads(fcntl.read_text(self.dir / ".state" / "workbench.json"))
         except (OSError, ValueError):
             marker = {}
         self.suggestion_turn = (marker.get("turn_id") if isinstance(marker, dict)
@@ -320,7 +320,7 @@ class Controller:
             return
         path = self.dir / ".state" / "workbench.json"
         try:
-            marker = json.loads(path.read_text(encoding="utf-8"))
+            marker = json.loads(fcntl.read_text(path))
             if not isinstance(marker, dict):
                 return
             marker.pop("turn_id", None)
@@ -1152,7 +1152,7 @@ class Controller:
                     raise ControlError(str(exc)) from None
                 changes.update(route)
             changes.update(session.model_changes(self.agent.cfg, value))
-        cfg = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
+        cfg = json.loads(fcntl.read_text(self.dir / "config.json"))
         cfg.update(changes)
         session._atomic_write_json(self.dir / "config.json", cfg)
         self.agent.cfg.update(changes)

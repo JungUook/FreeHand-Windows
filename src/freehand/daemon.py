@@ -50,7 +50,7 @@ def build_id() -> str:
 
 def read_state() -> dict[str, Any] | None:
     try:
-        state = json.loads(state_path().read_text(encoding="utf-8"))
+        state = json.loads(filelock.read_text(state_path()))
         return state if isinstance(state, dict) and state.get("url") and state.get("token") else None
     except (FileNotFoundError, ValueError):
         return None

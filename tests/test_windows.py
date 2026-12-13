@@ -1,6 +1,7 @@
 """Native Windows checks. All model traffic stays on a scripted loopback endpoint."""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -619,17 +620,6 @@ def test_private_writes_in_an_existing_folder(tmp_path, isolated_home, capsys):
     assert "shared ACL" in capsys.readouterr().out
 
 
-def test_context_editor_preserves_posix_arguments(monkeypatch):
-    from types import SimpleNamespace
-    from freehand import ui
-    settings = {}
-    monkeypatch.setattr(ui, "os", SimpleNamespace(name="posix", environ=settings))
-    path = Path("transcript.json")
-    assert ui.context_editor(path) == ["vi", str(path)]
-    settings["EDITOR"] = "vim -f"
-    assert ui.context_editor(path) == ["vim", "-f", str(path)]
-
-
 def test_unicode_clipboard_memory_and_fallback(monkeypatch):
     import ctypes
     from unittest.mock import MagicMock
@@ -657,3 +647,240 @@ def test_unicode_clipboard_memory_and_fallback(monkeypatch):
     out = MagicMock()
     tui.copy_to_clipboard("a", out)
     out.write_raw.assert_called_once_with("\x1b]52;c;YQ==\x07")
+
+
+def test_login_exports_cached_for_hooks_and_reloaded(tmp_path, monkeypatch):
+    from freehand import hooks
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("FREEHAND_BASH", shellenv.shell_path())
+    profile = tmp_path / ".bash_profile"
+    profile.write_bytes(b'echo load >> "$HOME/count"\nexec 9>"$HOME/lock"\nexport EXAMPLE=first\n')
+    assert inputs.run_shell('echo "$EXAMPLE"; exit 3', tmp_path) == (3, "first\n")
+    session.save_setting("hooks", {"pre_bash": ['test "$EXAMPLE" = first']})
+    assert hooks.run_event("pre_bash", {}, cwd=tmp_path, blocking=True) is None
+    assert (tmp_path / "count").read_text().splitlines() == ["load"]
+    profile.write_bytes(b'echo load >> "$HOME/count"\nexport EXAMPLE=second\n')
+    assert inputs.run_shell('echo "$EXAMPLE"', tmp_path) == (0, "second\n")
+    assert (tmp_path / "count").read_text().splitlines() == ["load", "load"]
+
+
+def test_login_home_drive_and_private_environment(tmp_path, monkeypatch):
+    home = tmp_path / "drive"
+    home.mkdir()
+    (home / ".bash_profile").write_bytes(b'export SELECTED="drive-$TEST_SESSION"\n')
+    (tmp_path / ".bash_profile").write_bytes(b'export SELECTED=profile\n')
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOMEDRIVE", home.drive)
+    monkeypatch.setenv("HOMEPATH", str(home)[len(home.drive):])
+    for value in ("one", "two"):
+        monkeypatch.setenv("TEST_SESSION", value)
+        assert inputs.run_shell('echo "$SELECTED"', tmp_path) == (0, f"drive-{value}\n")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert inputs.run_shell('echo "$SELECTED"', tmp_path) == (0, "profile\n")
+
+
+def test_hook_dev_stdin_and_exe_argument(tmp_path):
+    import json
+    from freehand import hooks
+    script = tmp_path / "guard.sh"
+    script.write_bytes(b'#!/bin/sh\ncat /dev/stdin > event.json\n')
+    cmd = f'"{script.as_posix()}" --tool C:/Windows/System32/whoami.exe'
+    session.save_setting("hooks", {"pre_bash": [cmd]})
+    for text in ("한글", "🍊" * 20000):
+        assert hooks.run_event("pre_bash", {"command": text}, cwd=tmp_path, blocking=True) is None
+        assert json.loads((tmp_path / "event.json").read_bytes()) == {"event": "pre_bash", "command": text}
+
+
+def test_sessions_without_programfiles(tmp_path, isolated_home):
+    env = {k: os.environ[k] for k in ("SystemRoot", "USERPROFILE", "TEMP", "TMP", "FREEHAND_HOME")}
+    env.update(PATH=str(Path(env["SystemRoot"]) / "System32"), PYTHONPATH=str(Path(__file__).parents[1] / "src"))
+    result = subprocess.run([sys.executable, "-m", "freehand", "sessions"], env=env, cwd=tmp_path,
+                            capture_output=True, timeout=30)
+    assert result.returncode == 0 and b"No sessions" in result.stdout
+
+
+def test_distinct_case_sensitive_projects_do_not_share_trust(tmp_path, monkeypatch):
+    from freehand import server
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    root = tmp_path / "case"
+    root.mkdir()
+    exe = Path(os.environ["SystemRoot"]) / "System32/fsutil.exe"
+    subprocess.run([exe, "file", "setCaseSensitiveInfo", root, "enable"], check=True, capture_output=True)
+    first, second = root / "Repo", root / "repo"
+    for path in (first, second):
+        path.mkdir()
+    assert not first.samefile(second)
+    session.set_trust(first, True)
+    assert session.trust(first) is True and session.trust(second) is None
+    assert session.folder_key(first) != session.folder_key(second)
+    hub = server.Hub(first)
+    hub.list_project(str(second), True)
+    assert {p["path"] for p in hub.projects(first)} == {str(first), str(second)}
+
+
+@pytest.mark.parametrize("raw", [r"\??\UNC\nohost\share", "/??/UNC/nohost/share", r"\??\GLOBALROOT\Device",
+                                 r"\??\Volume{123}\file", r"\rooted", "D:relative"])
+def test_nt_namespace_refused_before_lookup(tmp_path, monkeypatch, raw):
+    from freehand import server, windows_tools
+    hub = server.Hub(tmp_path)
+    assert windows_tools.remote(raw)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid folder reached filesystem")
+
+    with monkeypatch.context() as guard:
+        guard.setattr(os.path, "realpath", unexpected)
+        guard.setattr(Path, "stat", unexpected)
+        with pytest.raises(server.ApiError):
+            hub.folder(raw)
+        with pytest.raises(workbench.WorkbenchError):
+            hub.workbench.place({"folder": raw})
+        assert session.folder_key(raw) == raw
+
+
+def test_terminal_non_bmp_roundtrip_and_bundled_host(tmp_path, monkeypatch):
+    import importlib.util
+    from freehand import terminals, windows_terminal as win
+    from repl_driver import wait_until
+    package = Path(importlib.util.find_spec("winpty").origin).parent
+    assert (package / "conpty.dll").is_file() and (package / "OpenConsole.exe").is_file()
+    assert win._create_console.__name__ == "ConptyCreatePseudoConsole"
+    monkeypatch.delenv("FREEHAND_TERMINAL", raising=False)
+    term = terminals.Terminal(tmp_path, "emoji")
+    try:
+        term.write("echo ready-$((40+2))\n")
+        wait_until(lambda: "ready-42" in term.read()["output"])
+        term.write("printf 'in:%s\\n' 'A🍊B' | od -An -tx1 | tr -d ' \\n'; echo; echo done-$((40+2))\n")
+        wait_until(lambda: "done-42" in term.read()["output"])
+        assert "in:A🍊B\n".encode().hex() in term.read()["output"]
+    finally:
+        term.close()
+    wait_until(lambda: term.process.poll() is not None)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    assert win._console_api()[0] is win.kernel.CreatePseudoConsole
+
+
+def test_settings_and_models_retry_reader_sharing_errors(tmp_path, monkeypatch):
+    from freehand import hooks
+    from freehand.runtime import auth
+    session.save_setting("hooks", {"pre_bash": ["exit 1"]})
+    models = auth.home() / "models.json"
+    models.write_bytes(b'{"models": {"example": 100}}')
+    original = Path.read_text
+    attempts = {}
+
+    def read(path, *args, **kwargs):
+        if path in (models, session.settings_path()):
+            attempts[path] = attempts.get(path, 0) + 1
+            if attempts[path] <= 2:
+                raise PermissionError("replacing")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    assert hooks.configured("pre_bash")[0]["command"] == "exit 1"
+    assert session.models_cache()["models"] == {"example": 100}
+    assert min(attempts.values()) == 3
+    monkeypatch.setattr(session.fcntl, "read_text", lambda path: (_ for _ in ()).throw(PermissionError()))
+    assert session.models_cache() == {}
+    assert "could not load" in hooks.run_event("pre_bash", {}, cwd=tmp_path, blocking=True)
+
+
+def test_sidebar_unifies_existing_spellings_and_hidden_entries(tmp_path):
+    from freehand import server
+    project = tmp_path / "CaseProject"
+    project.mkdir()
+    alias = tmp_path / "caseproject"
+    hub = server.Hub(project)
+    for folder in (project, alias):
+        directory = session.create(folder, interactive=True)
+        info = json.loads((directory / "session.json").read_text(encoding="utf-8"))
+        assert info["cwd"] == str(project)
+        session._atomic_write_json(directory / "messages.json", [{"time": time.time(), "text": "hi"}])
+    # Simulate an older session saved before path canonicalization.
+    session._atomic_write_json(directory / "session.json",
+                               {**info, "project": str(alias), "cwd": str(alias), "pinned": True})
+    hub.list_project(str(alias), True)
+    view = hub.overview(alias)
+    assert len(view["projects"]) == len(view["pinned"]) == 1
+    assert view["projects"][0]["count"] == len(view["sessions"]) == 2
+    hub.list_project(str(alias), False)
+    assert not hub.overview(None)["projects"] and not hub.overview(None)["pinned"]
+    assert len(hub.overview(project)["sessions"]) == 2
+    hub.list_project(str(project), True)
+    assert len(hub.overview(None)["projects"]) == 1
+
+
+@pytest.mark.parametrize("mode", ["timeout", "cancel"])
+def test_command_cleanup_preserves_responsive_service(tmp_path, monkeypatch, mode):
+    from freehand.runtime import winprocess
+    from freehand.runtime.agent import Agent
+    from repl_driver import wait_until
+    (tmp_path / "start.py").write_bytes(b"""from freehand.mcp import start_daemon
+import sys
+start_daemon([sys.executable, 'worker.py'])
+""")
+    (tmp_path / "worker.py").write_bytes(b"""from pathlib import Path
+import time
+Path("ready").touch()
+for _ in range(600):
+    if Path("stop").exists():
+        break
+    if Path("ping").exists():
+        Path("pong").touch()
+    time.sleep(.05)
+""")
+    command = f'"{Path(sys.executable).as_posix()}" start.py; echo started; sleep 30'
+    children = []
+    launch = shellenv.bash
+
+    def track(*args, **kwargs):
+        children.append(launch(*args, **kwargs))
+        return children[-1]
+
+    monkeypatch.setattr(shellenv, "bash", track)
+    try:
+        if mode == "timeout":
+            agent = Agent(tmp_path / "session")
+            agent.log_to_stderr = False
+            agent.cfg["workdir"] = str(tmp_path)
+            result = agent.tool_bash({"command": command, "timeout_s": 6}, 1)
+            assert "started" in result and "[killed after 6s timeout]" in result
+        else:
+            proc = shellenv.bash(command, tmp_path, subprocess.DEVNULL)
+            wait_until(lambda: (tmp_path / "ready").exists(), timeout=15)
+            shellenv.kill_group(proc)
+        proc = children[0]
+        proc.wait(timeout=3)
+        services = set(winprocess._members(proc._services))
+        assert services
+        wait_until(lambda: set(winprocess._members(proc._freehand_job)) == services, timeout=3)
+        (tmp_path / "ping").touch()
+        wait_until(lambda: (tmp_path / "pong").exists(), timeout=3)
+    finally:
+        (tmp_path / "stop").touch()
+        for proc in children:
+            if proc.poll() is None:
+                shellenv.kill_group(proc)
+            proc.wait(timeout=5)
+            wait_until(lambda: not winprocess._members(proc._freehand_job), timeout=5)
+
+
+def test_command_cleanup_rechecks_after_inaccessible_member(monkeypatch):
+    from types import SimpleNamespace
+    from freehand.runtime import winprocess
+    proc = SimpleNamespace(_freehand_job="all", _services="services")
+    pending = [1, 2]
+    seen = []
+
+    def stop(pid, job, services, deadline):
+        seen.append(pid)
+        if len(seen) == 1:
+            raise PermissionError("exiting console host")
+        pending.remove(pid)
+        return False
+
+    monkeypatch.setattr(winprocess, "_members", lambda job: pending.copy() if job == "all" else [3])
+    monkeypatch.setattr(winprocess, "_stop_member", stop)
+    shellenv.kill_group(proc)
+    assert seen == [1, 2, 1] and not pending

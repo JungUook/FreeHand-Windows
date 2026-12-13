@@ -11,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -92,7 +93,11 @@ def which(name: str) -> str | None:
 def git_executable() -> str:
     if os.name != "nt":
         return "git"
-    return which("git.exe") or str(Path(os.environ["ProgramFiles"]) / "Git/cmd/git.exe")
+    found = which("git.exe")
+    if found:
+        return found
+    installed = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git/cmd/git.exe"
+    return str(installed) if installed.is_file() else "git"
 
 
 def shell_path() -> str | None:
@@ -177,6 +182,68 @@ def decode_output(data: bytes) -> str:
     return "".join(lines)
 
 
+_login_cache: dict[tuple[Any, ...], dict[str, str]] = {}
+_login_lock = threading.Lock()
+
+
+def _bash_home(env: dict[str, str]) -> Path:
+    if env.get("HOME"):
+        return Path(env["HOME"])
+    drive = env.get("HOMEDRIVE", "") + env.get("HOMEPATH", "")
+    if drive and Path(drive).is_absolute() and Path(drive).is_dir():
+        return Path(drive)
+    return Path(env.get("USERPROFILE") or Path.home())
+
+
+def _profile_stamp(path: Path) -> tuple[int, int, int] | None:
+    try:
+        info = path.stat()
+        return info.st_ino, info.st_size, info.st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+def _bash_env(shell: str, cwd: Any, env: dict[str, str]) -> dict[str, str]:
+    """Run the user's login files independently of command stdin. Reuse only matching exported environments."""
+    home = _bash_home({k.upper(): v for k, v in env.items()})
+    profiles = (".bash_profile", ".bash_login", ".profile", ".bashrc")
+    stamps = tuple(_profile_stamp(home / name) for name in profiles)
+    if not (any(stamps) or os.environ.get("FREEHAND_BASH") or Path(shell).parent.parent.name.lower() == "usr"):
+        return env
+    # Include the caller's filtered environment: a restrictive command must never inherit another session's exports.
+    key = (shell, str(home), str(cwd or Path.cwd()), stamps, tuple(sorted(env.items())))
+    with _login_lock:
+        if key in _login_cache:
+            return _login_cache[key].copy()
+        # Keep profile output out of the environment and do not expose the session's command to profile fd changes.
+        probe = r'builtin printf "\0FH-EXPORTS\0"; exec /usr/bin/env -0'
+        proc = launch([shell, "-lc", probe, "bash"], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            data = proc.communicate(timeout=15)[0]
+        except BaseException as exc:
+            kill_group(proc)
+            proc.wait()
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise OSError("Timed out loading the Git Bash login environment.") from None
+            raise
+        marker, fields = data.partition(b"\0FH-EXPORTS\0")[1:]
+        if proc.returncode or not marker or not fields.endswith(b"\0"):
+            raise OSError("Git Bash could not load the login environment. Check the shell profile.")
+        exported = {}
+        for item in fields.split(b"\0"):
+            name, sep, value = item.decode("utf-8", "replace").partition("=")
+            if sep and name and name not in {"PWD", "OLDPWD", "SHLVL", "_", winprocess.DAEMON_JOB}:
+                exported[name] = value
+        # A native Windows process requires a semicolon PATH. Restore the shell's colon PATH inside Bash.
+        exported["_FH_LOGIN_PATH"] = exported.get("PATH", "")
+        exported["PATH"] = env.get("PATH", "")
+        if len(_login_cache) >= 8:
+            _login_cache.pop(next(iter(_login_cache)))
+        _login_cache[key] = exported
+        return exported.copy()
+
+
 def bash(command: str, cwd: Any, stdout: Any, env: dict[str, str] | None = None, *,
          input_data: bytes = b"", stderr: Any = subprocess.STDOUT) -> subprocess.Popen:
     shell = shell_path()
@@ -190,32 +257,28 @@ def bash(command: str, cwd: Any, stdout: Any, env: dict[str, str] | None = None,
                            ("LANG", "C.UTF-8"), ("PYTHONUTF8", "1")):
             if key not in keys:
                 env[key] = value
-        # Git for Windows' bin/bash sets up the tool paths even without a login. Read personal login
-        # files every time they exist, including when the user adds one in the middle of a session.
-        home = Path(env.get(keys.get("HOME", "")) or env.get(keys.get("USERPROFILE", "")) or Path.home())
-        profiles = (".bash_profile", ".bash_login", ".profile", ".bashrc")
-        login = bool(os.environ.get("FREEHAND_BASH") or Path(shell).parent.parent.name.lower() == "usr"
-                     or any((home / name).is_file() for name in profiles))
+        env.pop("_FH_LOGIN_PATH", None)
+        env = _bash_env(shell, cwd, winprocess.spelling(env))
         shim = bash_path(Path(__file__).resolve().parent / "bin")
-        # MSYS reparses backslashes and can silently truncate a long argument at ~8K. A private, delete-on-close
-        # handle transports the bytes instead. Keep stdin empty for commands and $0/line numbers as in bash -c.
-        # Ordinary tools such as rg check the type of stdin. Hooks get only the JSON tail, never the command.
-        bootstrap = ('if ! type -P python3 >/dev/null || [[ $(type -P python3) == */WindowsApps/* ]]; then '
-                     'export PATH="$1:$PATH"; fi; shift; IFS= read -r -d "" _fh_command <&9 || :; '
-                     'exec 0' + ('< <(cat <&9)' if input_data else '</dev/null') + ' 9<&-; eval "$_fh_command"')
-        # A profile may read stdin. Reserve a descriptor before starting the login shell and leave stdin at EOF.
-        if login:
-            argv = [shell, "-c", 'exec "$BASH" -lc "$1" bash "$2" 9<&0 </dev/null', "bash", bootstrap, shim]
+        # A short read of the NUL-terminated command must never report an empty command as success.
+        bootstrap = ('if [[ -v _FH_LOGIN_PATH ]]; then export PATH="$_FH_LOGIN_PATH"; unset _FH_LOGIN_PATH; fi; '
+                     'if ! type -P python3 >/dev/null || [[ $(type -P python3) == */WindowsApps/* ]]; then '
+                     'export PATH="$1:$PATH"; fi; shift; IFS= read -r -d "" _fh_command || exit 125; ')
+        # Git Bash can reopen a here-string through /dev/stdin. A process substitution pipe is not reopenable.
+        if input_data:
+            # Bash read issues a syscall per byte on MSYS. Read the single JSON record in bulk, even for 1 MB.
+            bootstrap += ('_fh_json=$(/usr/bin/cat) || exit 125; '
+                          'exec 0<<<"$_fh_json" || exit 125; unset _fh_json; ')
         else:
-            argv = [shell, "-c", "exec 9<&0 </dev/null; " + bootstrap, "bash", shim]
-        if "\0" in command:
+            bootstrap += 'exec 0</dev/null || exit 125; '
+        argv = [shell, "-c", bootstrap + 'eval "$_fh_command"', "bash", shim]
+        if "\0" in command or b"\0" in input_data:
             raise ValueError("embedded null byte")
         with tempfile.TemporaryFile() as script:
-            script.write(command.replace("\r\n", "\n").encode("utf-8"))
+            script.write(command.replace("\r\n", "\n").encode("utf-8") + b"\0")
             if input_data:
-                # A hook's JSON body follows a NUL delimiter, never part of the command being evaluated.
-                script.write(b"\0" + input_data)
+                script.write(input_data)
             script.seek(0)
-            return launch(argv, cwd=cwd, stdout=stdout, stderr=stderr, stdin=script, env=winprocess.spelling(env))
+            return launch(argv, cwd=cwd, stdout=stdout, stderr=stderr, stdin=script, env=env)
     return launch([shell, "-lc", command], cwd=cwd, stdout=stdout, stderr=subprocess.STDOUT,
                   stdin=subprocess.DEVNULL, env=env)

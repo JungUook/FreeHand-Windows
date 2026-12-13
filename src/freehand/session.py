@@ -158,7 +158,7 @@ def read_settings() -> dict[str, Any]:
     that nothing goes on as if the settings were the defaults (and nothing writes over what is in the file)."""
     path = settings_path()
     try:
-        text = path.read_text(encoding="utf-8-sig")
+        text = fcntl.read_text(path).removeprefix("\ufeff")
     except FileNotFoundError:
         return {}
     except (OSError, UnicodeDecodeError) as exc:
@@ -179,18 +179,32 @@ def read_settings() -> dict[str, Any]:
     return data
 
 
-def load_settings() -> dict[str, Any]:
+def load_settings(*, strict: bool = False) -> dict[str, Any]:
     """The settings, or {} when the file cannot be used: the command line refuses to start with such a file
     (cli.main), so this only happens when it breaks while a session is open."""
     try:
         data = read_settings()
         if os.name == "nt" and any(k in data for k in ("hooks", "projects", "mcp_servers")):
             path = settings_path()
-            if not all(fcntl.private_access(p, writes_only=True) for p in (path.parent, path)):
-                for key in ("hooks", "projects", "mcp_servers"):
-                    data.pop(key, None)
+            for item in (path.parent, path):
+                access = fcntl.private_access(item, writes_only=True)
+                if access is None:
+                    # A replacement may also race the ACL query.
+                    for delay in (.002, .01, .05):
+                        time.sleep(delay)
+                        access = fcntl.private_access(item, writes_only=True)
+                        if access is not None:
+                            break
+                    if access is None and strict:
+                        raise SettingsError("Cannot verify settings permissions.")
+                if not access:
+                    for key in ("hooks", "projects", "mcp_servers"):
+                        data.pop(key, None)
+                    break
         return data
     except SettingsError:
+        if strict:
+            raise
         return {}
 
 
@@ -227,8 +241,8 @@ def _settings_lock() -> Iterator[None]:
         yield
 
 
-def _atomic_write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _atomic_write_json(path: Path, data: Any, *, parents: bool = True) -> None:
+    path.parent.mkdir(parents=parents, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
     text = json.dumps(data, indent=1, ensure_ascii=False) + "\n"
     if os.name == "nt":
@@ -421,9 +435,9 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
 
 def models_cache() -> dict[str, Any]:
     try:
-        data = json.loads((auth.home() / "models.json").read_text(encoding="utf-8-sig"))
+        data = json.loads(fcntl.read_text(auth.home() / "models.json").removeprefix("\ufeff"))
         return data if isinstance(data, dict) else {}
-    except (FileNotFoundError, ValueError):
+    except (OSError, ValueError):
         return {}
 
 
@@ -586,6 +600,8 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
         # Outside the session: trashing its conversation must not remove files a branch still works on.
         cwd = (auth.home() / "workspaces" / sid).resolve()
         cwd.mkdir(parents=True)
+    elif os.name == "nt":
+        cwd = Path(folder_key(cwd))
     prompt = PROMPT.read_text(encoding="utf-8-sig")
     prompt += DISPLAY_NOTE if web else ""
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
@@ -957,7 +973,8 @@ def folder_key(value: str | Path) -> str:
     if os.name != "nt" or not value:
         return str(value)
     from freehand.windows_tools import remote
-    return os.path.normcase(str(value) if remote(value) else os.path.realpath(value))
+    # GetFinalPathNameByHandle restores the stored spelling without folding case-sensitive siblings together.
+    return str(value) if remote(value) else os.path.realpath(value)
 
 
 def for_cwd(cwd: Path, interactive_only: bool = True) -> list[dict[str, Any]]:
@@ -1001,7 +1018,15 @@ def trust(cwd: Path) -> bool | None:
     level = projects.get(key)
     if os.name == "nt" and key not in projects:
         # Do not follow a previously trusted junction that may now point at a different directory.
-        level = next((v for k, v in projects.items() if os.path.normcase(k) == os.path.normcase(key)), None)
+        for saved, value in projects.items():
+            if os.path.normcase(saved) != os.path.normcase(key):
+                continue
+            try:
+                if os.path.normcase(os.path.realpath(saved)) == os.path.normcase(key) and os.path.samefile(saved, key):
+                    level = value
+                    break
+            except OSError:
+                continue
     # a value edited by hand into something else is asked about again, rather than stopping every session
     return {"trusted": True, "untrusted": False}.get(level) if isinstance(level, str) else None
 

@@ -37,7 +37,7 @@ from typing import Any
 from freehand import __version__, connections, export, mcp, modelicons, session, ui, usercommands, workbench
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.html_preview import HTML_FILES, HTMLPreviews
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, filelock, providers
 from freehand.runtime.agent import plan_signs
 
 WEB = Path(__file__).resolve().parent / "web"
@@ -246,6 +246,14 @@ def linked_file_action(path: Path, action: str, *, browser_url: str = "", editor
         raise ApiError(409, "The system could not open this file. Use Download or Copy path instead.") from None
 
 
+def _project_exists(path: str) -> bool:
+    if os.name == "nt":
+        from freehand.windows_tools import remote
+        if remote(path):
+            return False
+    return Path(path).is_dir()
+
+
 class Hub:
     """What one server process holds: the token, the folder it was started in, and the sessions it has open."""
 
@@ -357,6 +365,7 @@ class Hub:
         for s in found:
             folder = session.project_path(s)
             if s.get("interactive") and folder:          # a worktree's conversations are listed under its project
+                folder = session.folder_key(folder)
                 if s.get("archived"):
                     archived[folder] = archived.get(folder, 0) + 1
                     rows.setdefault(folder, [])
@@ -364,16 +373,16 @@ class Hub:
                 rows.setdefault(folder, []).append(self.row(s))
         for listed in rows.values():
             listed.sort(key=lambda r: not r["pinned"])         # stable: pinned first, each part newest first
-        fresh = [p for p in dict.fromkeys(([str(cwd)] if cwd else []) + list(reversed(saved.get("added") or [])))
-                 if p not in rows and Path(p).is_dir()]
-        hidden = set(saved.get("hidden") or []) - {str(cwd)}
-        every = set(every)
+        candidates = ([str(cwd)] if cwd else []) + list(reversed(saved.get("added") or []))
+        fresh = [p for p in dict.fromkeys(map(session.folder_key, candidates)) if p not in rows and _project_exists(p)]
+        hidden = {session.folder_key(p) for p in saved.get("hidden") or []} - {session.folder_key(cwd or "")}
+        every = {session.folder_key(p) for p in every if p}
         shown = [p for p in list(rows) + fresh if p not in hidden]
         # two folders of one name (~/a/proj, ~/b/proj) read as two "proj": the one above tells them apart
         names = [Path(p).name or p for p in shown]
         twice = {n for n in names if names.count(n) > 1}
         return [{"path": p, "name": f"{Path(p).parent.name}/{n}" if n in twice and Path(p).parent.name else n,
-                 "missing": not Path(p).is_dir(),
+                 "missing": not _project_exists(p),
                  "sessions": rows.get(p, []) if p in every else rows.get(p, [])[:MAX_LISTED],
                  "count": len(rows.get(p, [])), "archived": archived.get(p, 0)}
                 for p, n in list(zip(shown, names))[:max(limit, 1)]]
@@ -393,7 +402,7 @@ class Hub:
         its session.json, as its title is."""
         c = self.controller(sid)
         path = c.dir / "session.json"
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(filelock.read_text(path))
         if on:
             data[name] = True
         else:
@@ -442,8 +451,9 @@ class Hub:
         if not path:
             raise ApiError(400, "Which folder?")
         saved = session.load_settings().get("web_projects") or {}
-        added = [p for p in saved.get("added") or [] if p != path]
-        hidden = [p for p in saved.get("hidden") or [] if p != path]
+        path = session.folder_key(path)
+        added = [p for p in saved.get("added") or [] if session.folder_key(p) != path]
+        hidden = [p for p in saved.get("hidden") or [] if session.folder_key(p) != path]
         session.save_setting("web_projects", {"added": added + [path] if listed else added,
                                               "hidden": hidden if listed else hidden + [path]})
         return path
@@ -468,13 +478,14 @@ class Hub:
                       "count": len(loose), "archived": archived}
         # every pinned conversation, from any project or none, also above both lists: newest first, as found is
         pinned = [self.row(s) for s in found if s.get("interactive") and s.get("pinned") and not s.get("archived")
-                  and (session.project_path(s) is None or session.project_path(s) in listed)]
+                  and (session.project_path(s) is None or session.folder_key(session.project_path(s)) in listed)]
         total, projects = len(projects), projects[:max(limit, 1)]
-        rows = next((p["sessions"] for p in projects if p["path"] == str(cwd)), []) if cwd else no_project["sessions"]
+        current = session.folder_key(cwd) if cwd else None
+        rows = next((p["sessions"] for p in projects if p["path"] == current), []) if cwd else no_project["sessions"]
         settings = session.load_settings()
         fresh = session.new_config(cwd or self.cwd, interactive=True)
         return {"version": __version__, "message_modes": ["steer", "queue"],
-                "cwd": str(cwd) if cwd else None, "no_project": no_project,
+                "cwd": current, "no_project": no_project,
                 "home": str(Path.home()), "sessions": rows,
                 "model": fresh.get("model"), "reasoning_effort": fresh.get("reasoning_effort"),
                 "models_scope": ui.models_scope(fresh), "service": ui.service_text(fresh),
@@ -686,15 +697,17 @@ class Hub:
         owned = [t for t in list(self.workbench.terminals.values()) if t.owner == sid]
         if any(t.process.poll() is None for t in owned):
             raise ApiError(409, "Close this conversation's integrated terminals before deleting it.")
-        try:
-            session.trash(c.dir)
-        except (OSError, RuntimeError) as exc:
-            raise ApiError(409, f"Session not deleted: {exc}") from None
+        with c.lock:
+            c.idle()
+            c.suggestions.detach()
+            try:
+                session.trash(c.dir)
+            except (OSError, RuntimeError) as exc:
+                raise ApiError(409, f"Session not deleted: {exc}") from None
+            c.closed = True
         for terminal in owned:
             self.workbench.terminals.pop(terminal.id, None)
         c.emit({"type": "deleted"})                     # a page open on it elsewhere moves on, and says why
-        c.closed = True
-        c.suggestions.cancel()
         with self.lock:
             self.controllers.pop(sid, None)
 
@@ -765,7 +778,8 @@ class Hub:
                                                                    "base": base}, web=True)
         else:
             d = session.create(cwd, interactive=True, web=True)
-        if str(cwd) in ((session.load_settings().get("web_projects") or {}).get("hidden") or []):
+        hidden = (session.load_settings().get("web_projects") or {}).get("hidden") or []
+        if cwd and session.folder_key(cwd) in map(session.folder_key, hidden):
             self.list_project(cwd, True)              # worked in again: it is a project of the sidebar again
         with self.lock:
             self.controllers[d.name] = Controller(d, Path(session.info(d)["cwd"]))

@@ -581,7 +581,8 @@ def test_keys_toggle_the_sidebar_list_the_keys_rename_and_return_from_menus(tmp_
         page.wait_for("Boolean(document.querySelector('.pop[role=menu]'))")
         _press(page, "Escape", 27)
         page.wait_for(f"!document.querySelector('.pop') && document.activeElement.dataset.menu === 'session:{sid}'")
-        page.eval("addProject('/no/such/folder')")
+        missing = tmp_path / "no" / "such" / "folder"
+        page.eval(f"addProject({json.dumps(str(missing))})")
         page.wait_for("$('notice').textContent.includes('does not exist')")
         assert not page.exceptions, page.exceptions
     finally:

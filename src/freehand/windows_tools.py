@@ -74,7 +74,9 @@ def split_command(line: str) -> list[str]:
 def remote(raw: str | Path) -> bool:
     # Both slash types are separators in Win32 paths, including UNC and device namespaces.
     value = str(raw).replace("/", "\\")
-    return value.startswith("\\\\") or Path(value).drive.startswith("\\\\")
+    # A single leading separator can also enter the native NT namespace. Drive-relative paths depend on
+    # hidden per-drive state; only a local absolute drive or an ordinary relative path is suitable here.
+    return value.startswith("\\") or bool(re.match(r"^[a-z]:(?!\\)", value, re.I))
 
 
 def native_path(raw: str) -> str:

@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import nt
 import os
 import subprocess
+import time
 import uuid
 import weakref
 from ctypes import wintypes
@@ -170,28 +172,49 @@ def _in_job(process: wintypes.HANDLE, job: wintypes.HANDLE) -> bool:
     return bool(result.value)
 
 
+def _stop_member(pid: int, job: wintypes.HANDLE, services: wintypes.HANDLE, deadline: float) -> bool:
+    # Pin the process before checking both jobs. A PID from the snapshot may already have been reused.
+    handle = wintypes.HANDLE(kernel.OpenProcess(0x101001, False, pid))  # query, synchronize, terminate
+    if not handle:
+        return ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER for a PID that is already gone
+    try:
+        if not _in_job(handle, job) or _in_job(handle, services) or kernel.WaitForSingleObject(handle, 0) == 0:
+            return True
+        # Closing Bash can already be tearing down conhost. TerminateProcess can return ACCESS_DENIED
+        # before the process handle is signaled. Keep the wait short so other members also get a turn.
+        kernel.TerminateProcess(handle, 1)
+        kernel.WaitForSingleObject(handle, max(0, min(50, int((deadline - time.monotonic()) * 1000))))
+        return False  # take another snapshot to include children created just before termination
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def kill(proc: subprocess.Popen) -> None:
     job, services = proc._freehand_job, proc._services
-    if not _members(services):
-        if not kernel.TerminateJobObject(job, 1):
-            raise ctypes.WinError(ctypes.get_last_error())
-        return
-    # Most cancellations use TerminateJobObject. For commands that started a persistent service, close
-    # only the command's members. Recheck membership on a pinned handle to avoid killing a reused PID.
+    deadline = time.monotonic() + 2
     while True:
-        stopped = False
-        for pid in _members(job):
-            handle = wintypes.HANDLE(kernel.OpenProcess(0x101001, False, pid))  # query, synchronize, terminate
-            if not handle:
-                if ctypes.get_last_error() == 87:  # already gone
-                    continue
-                raise ctypes.WinError(ctypes.get_last_error())
-            try:
-                if _in_job(handle, job) and not _in_job(handle, services) and kernel.WaitForSingleObject(handle, 0):
-                    if not kernel.TerminateProcess(handle, 1) and kernel.WaitForSingleObject(handle, 0):
-                        raise ctypes.WinError(ctypes.get_last_error())
-                    stopped = True
-            finally:
-                kernel.CloseHandle(handle)
-        if not stopped:
+        try:
+            if not _members(services) and kernel.TerminateJobObject(job, 1):
+                return
+            # Do not let a single inaccessible or exiting process prevent the other commands from stopping.
+            done = True
+            for pid in _members(job):
+                try:
+                    if not _stop_member(pid, job, services, deadline):
+                        done = False
+                except OSError:
+                    done = False
+            if done:
+                return
+        except OSError:
+            # Never terminate an entire job if the service membership query failed.
+            pass
+        if time.monotonic() >= deadline:
             break
+        time.sleep(.01)
+    # A failed query must not leave the caller waiting indefinitely for the shell. Popen owns its handle.
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    logging.getLogger(__name__).warning("Could not confirm that all command processes stopped (PID %s).", proc.pid)

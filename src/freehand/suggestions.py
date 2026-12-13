@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import session
+from freehand.runtime import filelock
 from freehand.runtime.agent import Agent
 from freehand.runtime.compaction import SummaryRequest
 
@@ -51,7 +52,7 @@ class Suggestions:
 
     def read(self) -> dict[str, Any]:
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = json.loads(filelock.read_text(self.path))
             return data if isinstance(data, dict) else {}
         except (OSError, ValueError):
             return {}
@@ -59,7 +60,14 @@ class Suggestions:
     def save(self, data: dict[str, Any]) -> None:
         self.saved = data
         # Persist before requesting so a reload or crash cannot cause an automatic repeat charge.
-        session._atomic_write_json(self.path, data)
+        # A late completion may create .state, but must never recreate its deleted session directory.
+        session._atomic_write_json(self.path, data, parents=False)
+
+    def detach(self) -> None:
+        """Prevent an in-flight worker from writing or publishing after the session is trashed."""
+        with self.lock:
+            self.cancel()
+            self.stop = self.agent = None
 
     def cancel(self, turn: str | None = None) -> None:
         with self.lock:

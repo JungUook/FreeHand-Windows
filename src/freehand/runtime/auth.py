@@ -156,7 +156,7 @@ class Store:
 
     def load(self) -> dict[str, Any]:
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = json.loads(fcntl.read_text(self.path))
         except FileNotFoundError:
             data = {}
         data.setdefault("active", None)

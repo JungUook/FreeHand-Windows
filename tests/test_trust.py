@@ -4,6 +4,7 @@ Freehand looks at it."""
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 
 import pytest
@@ -138,7 +139,8 @@ def test_looking_at_a_repository_does_not_run_its_fsmonitor(tmp_path):
     work.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=work, check=True)
     (work / "a.txt").write_text("a\n")
-    subprocess.run(["git", "config", "core.fsmonitor", f"touch {ran}; false"], cwd=work, check=True)
+    command = f"touch {shlex.quote(ran.as_posix())}; false"
+    subprocess.run(["git", "config", "core.fsmonitor", command], cwd=work, check=True)
     subprocess.run(["git", "ls-files", "-co"], cwd=work, capture_output=True)
     if not ran.exists():
         pytest.skip("this git does not run core.fsmonitor for ls-files")

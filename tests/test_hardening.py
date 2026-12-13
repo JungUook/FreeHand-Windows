@@ -5,7 +5,6 @@ import json
 import os
 import shlex
 import shutil
-import signal
 import socket
 import stat
 import subprocess
@@ -100,40 +99,30 @@ def test_pre_and_post_bash_hooks_block_and_record(tmp_path):
     assert any(r["event"] == "post_bash" and r["command"] == "echo allowed" for r in records)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="background processes behave differently under cmd.exe")
+def _check_background_hook(tmp_path, monkeypatch, event, blocking):
+    from repl_driver import wait_until
+    # A shell PID is not a Windows process ID. Give this specific child a stop file and wait for its acknowledgement.
+    stop = shlex.quote((tmp_path / "stop").as_posix())
+    done = tmp_path / "done"
+    cmd = (f'(i=0; while [ $i -lt 300 ]; do i=$((i+1)); test -f {stop} && break; sleep .1; done; '
+           f'touch {shlex.quote(done.as_posix())}) &')
+    monkeypatch.setattr(hooks, "configured", lambda name: [{"command": cmd, "timeout_s": 6.0}])
+    started = time.monotonic()
+    try:
+        assert hooks.run_event(event, {"command": "echo hi"}, blocking=blocking) is None
+        assert time.monotonic() - started < 3.0
+        assert not done.exists()
+    finally:
+        (tmp_path / "stop").touch()
+        wait_until(done.exists, timeout=5, what="background hook exit")
+
+
 def test_a_pre_bash_hook_that_starts_a_background_process_returns_at_once(tmp_path, monkeypatch):
-    pid_file = tmp_path / "hook.pid"
-    monkeypatch.setattr(hooks, "configured",
-                        lambda event: [{"command": f"sleep 30 & echo $! > {shlex.quote(str(pid_file))}",
-                                        "timeout_s": 6.0}])
-    started = time.monotonic()
-    try:
-        assert hooks.run_event("pre_bash", {"command": "echo hi"}, blocking=True) is None
-        assert time.monotonic() - started < 3.0          # the hook itself exited at once
-    finally:
-        if pid_file.exists():
-            try:
-                os.kill(int(pid_file.read_text().strip()), signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+    _check_background_hook(tmp_path, monkeypatch, "pre_bash", True)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="background processes behave differently under cmd.exe")
 def test_an_observational_hook_that_starts_a_background_process_returns_at_once(tmp_path, monkeypatch):
-    pid_file = tmp_path / "hook.pid"
-    monkeypatch.setattr(hooks, "configured",
-                        lambda event: [{"command": f"sleep 30 & echo $! > {shlex.quote(str(pid_file))}",
-                                        "timeout_s": 6.0}])
-    started = time.monotonic()
-    try:
-        assert hooks.run_event("post_turn", {"command": "echo hi"}, blocking=False) is None
-        assert time.monotonic() - started < 3.0          # no stall for the background process
-    finally:
-        if pid_file.exists():
-            try:
-                os.kill(int(pid_file.read_text().strip()), signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+    _check_background_hook(tmp_path, monkeypatch, "post_turn", False)
 
 
 def test_a_blocking_hook_reason_comes_from_stdout_when_stderr_is_silent(tmp_path, monkeypatch):

@@ -328,7 +328,7 @@ def sha(data: bytes) -> str:
 
 def read_json(path: Path, default: Any) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(fcntl.read_text(path))
     except FileNotFoundError:
         return default
 

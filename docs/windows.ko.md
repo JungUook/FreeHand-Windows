@@ -51,15 +51,20 @@ freehand
 - 자동으로 찾은 Git for Windows의 `bin/bash.exe`는 개인 프로필이 없으면 로그인 초기화를 생략합니다.
   이때 앞쪽 검색 순서는 보통 `/mingw64/bin`, `/usr/bin`, `~/bin`입니다.
   `.bash_profile`, `.bash_login`, `.profile`, `.bashrc` 중 하나라도 있거나 `FREEHAND_BASH`로 직접 지정하면
-  매 명령마다 로그인 셸을 거칩니다. 일반적인 순서는 `~/bin`, `/mingw64/bin`, `/usr/local/bin`, `/usr/bin`, `/bin`이며
-  개인 설정에 따라 달라집니다. `.bashrc`를 읽을지는 로그인 프로필의 설정을 따릅니다.
+  처음에 로그인 셸을 열어 내보낸 환경 변수를 읽습니다. 같은 프로세스 안에서 작업 폴더와 환경이 같은 명령과 훅이
+  이 값을 다시 씁니다. 위 프로필 파일의 변경을 감지하면 다시 읽습니다. 홈은 `HOME`, 존재하는
+  `HOMEDRIVE`와 `HOMEPATH`의 조합, `USERPROFILE` 순서로 찾습니다.
+  `.bashrc`를 읽을지는 로그인 프로필의 설정을 따릅니다. 셸 전용 별칭과 내보내지 않은 변수는 유지되지 않습니다.
+  프로필에서 불러오는 다른 파일만 변경했다면 CLI나 로컬 서비스를 다시 시작하세요.
 - Python을 쓸 때는 `python`을 권장합니다. `python3`가 없거나 Microsoft Store 실행 별칭만 발견되면
   명령을 실행하는 Git Bash와 그 자식 프로세스의 `PATH` 앞에 `python`을 호출하는 작은 스크립트를 둡니다.
   `python3`, `env python3`, `xargs python3`, 자식 Bash, `#!/usr/bin/env python3`에서 동작합니다.
   Windows 사용자 `PATH`는 변경하지 않습니다. 실제 `python`은 설치되어 있어야 합니다.
 - 작업 폴더와 파일 미리보기에는 로컬 드라이브 경로를 사용하세요. Windows 네트워크 공유와 장치 경로는
   앱에서 링크를 열거나 이미지를 불러오는 과정에서 거부합니다. 직접 실행하는 명령은 계정 권한을 그대로 사용합니다.
-- 웹과 앱의 내장 터미널은 Windows ConPTY를 사용합니다. 직접 입력하는 터미널을 PowerShell로 바꾸려면
+- 웹과 앱의 내장 터미널은 이모지 입력을 위해 `pywinpty`의 `conpty.dll`과 `OpenConsole.exe`를 사용합니다.
+  이 파일들이 없는 설치에서는 Windows 기본 ConPTY를 사용하며 일부 이모지 입력이 깨질 수 있습니다.
+  직접 입력하는 터미널을 PowerShell로 바꾸려면
   `$env:FREEHAND_TERMINAL = 'powershell.exe'`를 설정하세요. PowerShell 7이 설치되어 있다면 `pwsh.exe`도 가능합니다.
   이미 실행 중인 백그라운드 서버가 있으면 작업을 마치고 서버도 종료한 뒤 새 설정으로 시작하세요.
 - 셸 훅은 Git Bash 문법으로 작성하세요. 예를 들어 `~/.freehand/hooks/check.sh`를 `pre_bash`에 등록하면
@@ -68,6 +73,7 @@ freehand
   Windows 실행 파일을 드라이브 절대 경로로 직접 지정하는 방식도 지원합니다.
 - 한글 출력은 UTF-8을 우선하고, 해석되지 않는 줄은 Windows OEM 코드 페이지로 읽습니다.
   한 줄에 여러 인코딩이 섞이는 도구는 도구 자체의 UTF-8 출력 옵션을 권장합니다.
+- 동시 저장 중에는 설정을 다시 읽습니다. 계속 읽을 수 없을 때는 `pre_bash` 훅을 확인할 수 없어 명령을 차단합니다.
 - Git Bash를 통하지 않고 Windows 프로그램에서 `python3`를 부르면 Microsoft Store 별칭으로 연결될 수 있습니다.
   이때는 설치된 `python.exe`의 전체 경로를 사용하세요.
 - 다른 계정이 쓸 수 있는 홈에서는 시작할 때 경고하고 설정 파일의 훅, 프로젝트 신뢰 기록, MCP 서버를 사용하지 않습니다.
@@ -104,7 +110,8 @@ Windows 버전은 수동으로 업데이트합니다. 포팅 변경을 유지한
 
 ## 개발자 검증
 
-[기존 검증 기록](windows-review.ko.md)과 [추가 검토 결과](windows-review-5.ko.md)에서 수정 항목과 검사 범위를 확인하세요.
+[기존 검증 기록](windows-review.ko.md), [추가 검토 결과](windows-review-5.ko.md),
+[9차 검토 결과](windows-review-9.ko.md)에서 수정 항목과 검사 범위를 확인하세요.
 
 저장소 루트에서 다음 명령으로 한글 경로, 긴 명령, 하위 프로세스 정리, 대화 재개, HTML 내보내기,
 ConPTY와 로컬 서버를 검사할 수 있습니다. 한글 스크립트 검사에는 PATH에서 실행 가능한 `python`이 필요합니다.
