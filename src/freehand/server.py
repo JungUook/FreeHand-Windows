@@ -495,7 +495,7 @@ class Hub:
                 "trust": session.trust(cwd) if cwd else None, "project": session.project_key(cwd) if cwd else None,
                 "efforts": session.model_efforts(fresh), "default_efforts": list(ui.EFFORTS),
                 "persistent_model": providers.PERSISTENT_MODEL,
-                "persistent_available": providers.supports_persistent(fresh, providers.PERSISTENT_MODEL),
+                "model_modes": providers.modes(fresh),
                 "theme": settings.get("web_theme") or "dark",
                 # not set, the page shows thoughts as text (the terminal, short of room, shows their titles); the
                 # work of a turn is folded into one line either way

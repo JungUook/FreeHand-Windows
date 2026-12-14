@@ -398,12 +398,13 @@ const effortName = (effort, offered) => (effort === "none" ? "Off"
 // The levels in order, as the server has them (session.fit_effort): the nearest offered one, a higher one on a tie,
 // and thinking is never turned off in place of a level.
 const LEVELS = ["none", "low", "medium", "high", "xhigh", "max"];
+const isMode = (effort) => effort === "persistent" || effort === "ultra";
 function fitEffort(effort, offered, model) {
   if (effort === "persistent" && model && model === view.overview?.persistent_model) return effort;
-  if (effort === "persistent" && !offered?.includes(effort)) effort = "high";
+  if (isMode(effort) && !offered?.includes(effort)) effort = "high";
   if (!offered?.length || offered.includes(effort)) return effort;
   const at = LEVELS.includes(effort) ? LEVELS.indexOf(effort) : LEVELS.indexOf("high");
-  const on = offered.filter((e) => e !== "none" && e !== "persistent"), choices = on.length ? on : offered;
+  const on = offered.filter((e) => e !== "none" && !isMode(e)), choices = on.length ? on : offered;
   const far = (e) => Math.abs(LEVELS.indexOf(e) - at);
   return choices.reduce((best, e) => (far(e) < far(best) || (far(e) === far(best)
     && LEVELS.indexOf(e) > LEVELS.indexOf(best)) ? e : best));
@@ -2765,8 +2766,8 @@ function drawModel() {
   chip.replaceChildren(modelName(model, modelLabel(model)));
   const offered = effortsFor(model);
   if (effort && offered.length) {
-    const blocked = effort === "persistent" && !offered.includes(effort);
-    chip.append(el("span", "effort", blocked ? "Persistent (unavailable)" : effortName(effort, offered)));
+    const blocked = isMode(effort) && !offered.includes(effort);
+    chip.append(el("span", "effort", blocked ? cap(effort) + " (unavailable)" : effortName(effort, offered)));
   }
   chip.title = [model, !(next.model || next.reasoning_effort) ? "Model and reasoning effort"
     : view.state ? "Set when the model is done, for your next message" : "For the session your message starts",
@@ -2810,7 +2811,8 @@ async function loadOverview(cwd, current = () => true) {
     delete view.next.models_scope;
     keep("next", view.next);
   }
-  if (view.next?.reasoning_effort === "persistent" && (view.next.model || data.model) !== data.persistent_model) {
+  if (isMode(view.next?.reasoning_effort)
+      && !data.model_modes?.[view.next.model || data.model]?.includes(view.next.reasoning_effort)) {
     delete view.next.reasoning_effort;
     keep("next", view.next);
   }
@@ -4467,8 +4469,8 @@ const chooseConnectionModel = guard(async (connection, model) => {
   closeMenus();
   const data = await loadOverview();                // the new default's models and scope, before the pick is set
   chooseNext("model", model, data.models_scope);    // the pick's own answer: a newer reload cannot take it away
-  if (effortNow() === "persistent" && model !== data.persistent_model) {
-    chooseNext("reasoning_effort", fitEffort("persistent", effortsFor(model)));
+  if (isMode(effortNow()) && !effortsFor(model).includes(effortNow())) {
+    chooseNext("reasoning_effort", fitEffort(effortNow(), effortsFor(model)));
   }
   rememberModel(model, connection.id);
   toast(hasDefault ? `New conversations will use ${connection.name} with ${model}`
@@ -4487,11 +4489,10 @@ const effortNow = () => (view.state ? view.state.pending?.reasoning_effort || vi
 // and every listed model; any other name (typed, or behind a gateway) is offered every level but "none".
 function effortsFor(model) {
   if (view.state && model === modelNow() && view.state.efforts) return view.state.efforts;
-  if (!view.state && model && model === view.overview?.persistent_model) {
-    return view.overview.persistent_available
-      ? [...view.overview.default_efforts, "persistent"] : view.overview.default_efforts;
-  }
   if (view.modelEfforts?.[model]) return view.modelEfforts[model];
+  if (!view.state && view.overview?.model_modes?.[model] instanceof Array) {
+    return [...view.overview.default_efforts, ...view.overview.model_modes[model]];
+  }
   if (!view.state && model === view.overview?.model && view.overview?.efforts) return view.overview.efforts;
   return view.overview?.default_efforts || ["low", "medium", "high", "xhigh", "max"];
 }
@@ -4726,14 +4727,12 @@ function pickModelAndEffort() {
       button.type = "button";
       button.setAttribute("aria-pressed", String(effort === effortNow()));
       button.addEventListener("click", () => { closeMenus(); setEffort(effort); });
-      if (effort === "persistent") {
-        button.classList.add("persistent");
-        button.append(el("small", "", "Up to 24h · May use more tokens"));
+      if (isMode(effort)) {
+        button.classList.add("mode", effort);
+        const hint = effort === "ultra" ? "Parallel agents · More usage" : "Extended work · More usage";
+        button.append(el("small", "", hint));
         efforts.append(button);
       } else row.append(button);
-    }
-    if (modelNow() === view.overview?.persistent_model && !offered.includes("persistent")) {
-      efforts.append(el("span", "sub", "For Persistent, choose an OpenAI API key connection in Settings → Models."));
     }
   }
   pop.append(search, list, efforts);

@@ -84,7 +84,7 @@ def test_settings_and_composer_offer_astra_reasoning_and_drop_persistent_on_swit
 
 
 @pytest.mark.parametrize("saved", [False, True])
-def test_chatgpt_astra_shows_api_key_guidance_without_selectable_persistent(client, chrome_page, saved):
+def test_chatgpt_astra_offers_and_saves_both_modes(client, chrome_page, saved):
     if saved:
         session.save_setting("reasoning_effort", "persistent")
     page = chrome_page
@@ -92,15 +92,25 @@ def test_chatgpt_astra_shows_api_key_guidance_without_selectable_persistent(clie
     picker = "document.querySelector('#dialog .conn-sub select[aria-label=Thinking]')"
     page.wait_for(f"Boolean({picker})")
     assert page.eval(f"[...{picker}.options].filter(o => !o.disabled).map(o => o.value)") == [
-        "", "low", "medium", "high", "xhigh", "max"]
-    assert page.eval(f"{picker}.closest('.conn-sub').innerText.includes('OpenAI API key')")
+        "", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
     if saved:
         assert page.eval(f"{picker}.value") == "persistent"
-        assert page.eval("view.overview.reasoning_effort") == "persistent"
+    page.eval(f"const p = {picker}; p.value = 'ultra'; p.dispatchEvent(new Event('change'))")
+    page.wait_for("view.overview.reasoning_effort === 'ultra'")
+    assert session.read_settings()["reasoning_effort"] == "ultra"
     page.eval("$('dialog').close(); $('model').click()")
-    page.wait_for("Boolean(document.querySelector('.pop.models .efforts'))")
-    assert page.eval("document.querySelector('.pop.models .efforts').innerText.includes('OpenAI API key')")
-    assert not page.eval("Boolean(document.querySelector('.pop.models .persistent'))")
+    page.wait_for("Boolean(document.querySelector('.pop.models .ultra'))")
+    assert page.eval("document.querySelector('.pop.models .ultra').getAttribute('aria-pressed')") == "true"
+    page.eval("document.querySelector('.pop.models .persistent').click()")
+    assert page.eval("effortNow()") == "persistent"
+    page.eval("$('model').click()")
+    page.eval("document.querySelector('.pop.models .ultra').click()")
+    assert page.eval("effortNow()") == "ultra"
+    page.eval("void chooseModel('gpt-6.2-sol')")
+    assert page.eval("effortNow()") == "ultra"
+    page.eval("void chooseModel('other')")
+    assert page.eval("effortNow()") == "high"
+
 
 
 def fill(page, label, value):

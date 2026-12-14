@@ -266,8 +266,9 @@ def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]
     """The reasoning efforts to offer for *model* (default: the config's) at the config's service: those the service
     publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say)."""
     name = str(model if model is not None else config.get("model") or "")
-    if providers.supports_persistent(config, name):
-        return [*modelmetadata.DEFAULT_EFFORTS, "persistent"]
+    special = providers.modes(config).get(name)
+    if special:
+        return [*modelmetadata.DEFAULT_EFFORTS, *special]
     cached = modelmetadata.clean_efforts(models_cache().get("efforts"))
     found = modelmetadata.efforts([cached, modelmetadata.bundled_efforts()], config.get("api_base"), name)
     return list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
@@ -275,17 +276,18 @@ def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]
 
 def fit_effort(effort: Any, efforts: list[str], model: str | None = None) -> Any:
     """The offered level nearest to *effort*, a higher one on a tie; thinking is never turned off in its place."""
-    if effort == "persistent" and model == providers.PERSISTENT_MODEL:
+    if ((effort == "persistent" and model == providers.PERSISTENT_MODEL)
+            or (effort == "ultra" and model in providers.plan_modes.ULTRA_MODELS)):
         # Credentials may have changed since this choice was saved. Let the runtime explain the mismatch
         # instead of silently running the same model at a different effort.
         return effort
-    if effort == "persistent" and effort not in efforts:
+    if effort in providers.plan_modes.MODES and effort not in efforts:
         effort = DEFAULT_CONFIG["reasoning_effort"]
     if not efforts or effort in efforts:
         return effort
     levels = modelmetadata.LEVELS
     at = levels.index(effort) if effort in levels else levels.index(DEFAULT_CONFIG["reasoning_effort"])
-    choices = [e for e in efforts if e not in ("none", "persistent")] or efforts
+    choices = [e for e in efforts if e in modelmetadata.DEFAULT_EFFORTS] or ["none"]
     return min(choices, key=lambda e: (abs(levels.index(e) - at), -levels.index(e)))
 
 
@@ -332,8 +334,8 @@ def save_session_setting(config: dict[str, Any], key: str, value: Any) -> None:
             if identity(config) != identity(data):
                 return
         data[key] = value
-        if key == "model" and data.get("reasoning_effort") == "persistent":
-            data["reasoning_effort"] = fit_effort("persistent", model_efforts(config, value), value)
+        if key == "model" and data.get("reasoning_effort") in providers.plan_modes.MODES:
+            data["reasoning_effort"] = fit_effort(data["reasoning_effort"], model_efforts(config, value), value)
         sync_connection(data)
         write_settings(data)
 
@@ -454,6 +456,9 @@ def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSE
                        "visibility": "list"} for m in client.models.list(limit=1000).data]
     else:
         data = auth.get_json(f"{api_base.rstrip('/')}/models", token, timeout=timeout)
+        if (provider == providers.RESPONSES and api_base.rstrip("/") == auth.RESOURCE and token
+                and isinstance(data.get("models"), list)):
+            providers.plan_modes.remember(token, data["models"])
         models = data.get("models") or [
             {"slug": m.get("id"), "display_name": m.get("name") or m.get("display_name"),
              "context_window": (m.get("context_window") or m.get("context_length") or m.get("max_model_len")

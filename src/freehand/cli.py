@@ -1268,8 +1268,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fork", "--fork-session", dest="fork", action="store_true",
                         help="with --resume or -c: go on in a copy of the session, leaving it as it was")
     parser.add_argument("--model", dest="session_model", help="model for this session")
-    parser.add_argument("--effort", dest="session_effort", choices=[*modelmetadata.LEVELS, "persistent"],
-                        help="model-specific effort or persistent (GPT-6.3 Astra, OpenAI API key, up to 24 hours)")
+    parser.add_argument("--effort", dest="session_effort", choices=[*modelmetadata.LEVELS, *providers.plan_modes.MODES],
+                        help="model-specific effort, ultra (ChatGPT agents), or persistent (GPT-6.3 Astra)")
     parser.add_argument("--provider", choices=list(providers.PROVIDERS),
                         help="the model API: OpenAI Responses (default; ChatGPT sign-in or OPENAI_API_KEY), Anthropic "
                              "(ANTHROPIC_API_KEY), Copilot (official SDK), or OpenAI-compatible Chat Completions "
@@ -1384,8 +1384,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--api-base", default=argparse.SUPPRESS, help="API base URL")
     p.add_argument("--api-key-env", default=argparse.SUPPRESS, help="environment variable holding the API key")
     p.add_argument("--model", help=f"model slug (default: preset model, or {CHECK_MODEL} on ChatGPT)")
-    p.add_argument("--effort", default="low", choices=modelmetadata.DEFAULT_EFFORTS,
-                   help="fixed reasoning effort (default low)")
+    p.add_argument("--effort", default="low", choices=[*modelmetadata.DEFAULT_EFFORTS, *providers.plan_modes.MODES],
+                   help="reasoning effort or mode (default low)")
     p.set_defaults(func=cmd_check)
     commands = set(sub.choices)
     rest, first = first_message(sys.argv[1:] if argv is None else list(argv), commands)
@@ -1415,8 +1415,9 @@ def main(argv: list[str] | None = None) -> int:
                                    overrides={k: v for k, v in overrides.items() if k != "reasoning_effort"})
         offered = session.model_efforts(probe)
         if args.session_effort not in offered:
-            if args.session_effort == "persistent":
-                print(providers.PERSISTENT_HELP, file=sys.stderr)
+            if args.session_effort in providers.plan_modes.MODES:
+                help_text = providers.PERSISTENT_HELP if args.session_effort == "persistent" else providers.ULTRA_HELP
+                print(help_text, file=sys.stderr)
                 return 2
             print(f"{probe.get('model')} takes the reasoning effort {', '.join(offered)}." if offered else
                   f"The reasoning effort of {probe.get('model')} cannot be set.", file=sys.stderr)

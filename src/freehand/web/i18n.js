@@ -260,10 +260,9 @@
   };
   Object.assign(zh, { "No conversations yet": "还没有会话", "No sessions yet": "还没有会话", "High": "高",
     "Medium": "中", "Low": "低", "Minimal": "最低", "Max": "最高", "Extra high": "极高",
-    "Persistent": "持续推理", "Up to 24h · May use more tokens": "最长 24 小时 · 可能消耗更多令牌",
-    "Persistent (unavailable)": "持续推理（不可用）",
-    "For Persistent, choose an OpenAI API key connection in Settings → Models.":
-      "如需持续推理，请在设置 → 模型中选择使用 OpenAI API 密钥的连接。" });
+    "Persistent": "持续推理", "Ultra": "多智能体", "Extended work · More usage": "持续工作 · 用量增加",
+    "Parallel agents · More usage": "并行智能体 · 用量增加", "Ultra (unavailable)": "多智能体（不可用）",
+    "Persistent (unavailable)": "持续推理（不可用）" });
   // What a walk through every page in Chinese still found in English: page bodies, tooltips, the pickers.
   Object.assign(zh, {
     "Context": "上下文", "Hide the sidebar": "隐藏侧栏", "Close the sidebar": "关闭侧栏",

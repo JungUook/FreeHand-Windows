@@ -27,7 +27,7 @@ replaced by defaults and never written over.
 |---|---|---|---|
 | `provider` | `openai-responses`, `anthropic`, `openai-chat` | `openai-responses` | the API of new sessions; `--provider` overrides it for one |
 | `model` | a model name | `gpt-6.1-sol`, or `claude-opus-5-5` with `anthropic` | written by `/model`; `--model` overrides it |
-| `reasoning_effort` | Model-specific levels or `persistent` | `high` | Set with `/effort` or override with `--effort` |
+| `reasoning_effort` | Fixed levels, `ultra` or `persistent` | `high` | Use `/effort` or `--effort` |
 | `service_tier` | a tier name or `null` | none | `openai-responses` only: explicit processing tier; unset omits it |
 | `api_base` | a URL | the provider's own | where requests go; the OpenAI ones include `/v1` |
 | `api_key_env` | a variable name | the provider's own, at its own address | which key signs requests (see below) |
@@ -193,19 +193,28 @@ Fixed levels include `low`, `medium`, `high`, `xhigh` (Extra high) and `max`. So
 Switching models fits the current effort to a supported level. For Chat Completions, `request_extra` remains
 an explicit wire override.
 
-For **Persistent**, choose the **OpenAI** API key connection in Settings → Models, make it the default,
-then start a new conversation with GPT-6.3 Astra. API usage is billed separately from ChatGPT.
-In the terminal, `freehand login openai --default` selects the key even if you are signed in with ChatGPT.
-Then run `freehand --model gpt-6.3-astra --effort persistent`.
+For [ChatGPT sign-in][plan-tools], including automatic authentication with a plan, the model picker
+offers additional modes. FreeHand checks the signed-in model catalog before sending a request.
+The active connection stays in use. If the selected mode is unavailable, select another effort or connection.
 
-This opt-in [beta mode](https://developers.openai.com/api/docs/guides/persistent-reasoning)
-uses a hosted clock and a 24-hour deadline in place of a fixed effort. It can consume more tokens.
-Freehand preserves the deadline across tool calls and stops at expiry. Keep the local service running.
-Freehand hides Persistent when [ChatGPT sign-in][plan-tools] is used, including when automatic authentication
-selects the plan. If a saved session uses that route or the API rejects
-`clock`, Freehand stops and explains how to change connections. It never switches credentials or effort on rejection.
-To return to fixed effort, choose a level such as `/effort max`.
+- **Persistent** on GPT-6.3 Astra uses the model's Persistent instructions and deadline.
+  FreeHand provides local UTC time and interruptible waits. The model currently specifies a 24-hour
+  budget that renews on the next request after 12 hours. Keep FreeHand running. Stop the task to end it early.
+- **Ultra** lets the model delegate independent tasks to up to three local agents in parallel. FreeHand
+  uses the reasoning level from the model catalog and tools in the `freehand_agents` namespace.
+  Workers inherit the working directory, initial project context, shell hooks and environment policy.
+  Each has a separate transcript and can change the same files. They cannot delegate further.
+  The parent can wait for results, follow up or close a worker. Ending the turn stops outstanding workers.
+  Their usage counts toward the session. Requests already in flight can finish after a cost limit is reached.
 
+Both modes can use more tokens. Select one at a time with `/effort persistent` or `/effort ultra`,
+or start with `freehand --model gpt-6.3-astra --effort ultra`. Use `/effort max` to return to fixed effort.
+
+With an **OpenAI API key**, GPT-6.3 Astra uses [Persistent reasoning][persistent-api] with a hosted clock
+and a fixed 24-hour deadline. API usage is billed separately from ChatGPT. Ultra requires ChatGPT sign-in.
+If a connection rejects the clock, FreeHand stops without retrying on a different transport or changing credentials.
+
+[persistent-api]: https://developers.openai.com/api/docs/guides/persistent-reasoning
 [plan-tools]: https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations
 
 ### Progress updates

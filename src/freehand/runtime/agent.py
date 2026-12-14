@@ -50,6 +50,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import providers as _providers
     from . import compaction as _compaction
     from . import progress as _progress
+    from . import collaboration, plan_modes
     from . import shellenv as _shellenv
     from . import calltrace as _trace
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
@@ -59,6 +60,7 @@ except ImportError:                    # run as a script (container mode): its o
     import providers as _providers  # noqa: E402
     import compaction as _compaction  # noqa: E402
     import progress as _progress  # noqa: E402
+    import collaboration, plan_modes  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import calltrace as _trace  # noqa: E402
 # Re-exported: the stream helpers live with the providers.
@@ -235,7 +237,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "stream": "stream responses as server-sent events; always on with a ChatGPT sign-in, which requires it",
         "prompt_cache_key": "send the session ID as prompt_cache_key and as the session_id header, so the provider routes "
                             "every turn of the session to the same prompt cache",
-        "reasoning_effort": "model-specific effort up to max, or persistent for GPT-6.3 Astra on OpenAI Responses",
+        "reasoning_effort": "model-specific level, Ultra on ChatGPT, or Persistent for GPT-6.3 Astra",
         "reasoning_summary": "auto | concise | detailed: ask for reasoning summaries to show the person; null = none",
         "service_tier": "openai-responses: processing tier sent unchanged, e.g. priority; null = omit the field",
         "progress_updates": "progress instructions and bounded silence reminders; interactive sessions default to true",
@@ -578,12 +580,11 @@ class ModelError(Exception):
                 or bool(UNPAIRED.search(message)))
 
 
-class PersistentUnavailable(ModelError):
+class ModeUnavailable(ModelError):
     """A capability mismatch. Retrying, changing transports or repairing the transcript cannot add a tool."""
 
-    def __init__(self, status: int = 0):
-        reason = "This connection rejected the clock tool. " if status else ""
-        super().__init__(status, reason + _providers.PERSISTENT_HELP)
+    def __init__(self, message: str, status: int = 0):
+        super().__init__(status, message)
 
 
 def image_input_error(body: str) -> bool:
@@ -744,6 +745,9 @@ class Agent:
         self._summary = ""                              # the reasoning summary part being streamed
         self._compacting = False
         self._summary_request: Any = None
+        self.plan_turn = plan_modes.Turn()
+        self.team: collaboration.Team | None = None
+        self.parent: Agent | None = None
         self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
         self.pre_bash_hook: Callable[[str], str | None] | None = None
@@ -796,6 +800,9 @@ class Agent:
         with self._cancel_lock:
             self._cancel.set()
             proc, resp, abort = self._proc, self._resp, self._abort
+        team = self.team
+        if team is not None:
+            team.cancel()
         if proc is not None:
             try:
                 _shellenv.kill_group(proc)
@@ -1142,9 +1149,12 @@ class Agent:
         self._last_transport = "http"
         request = self._summary_request or self
         persistent = request.cfg.get("reasoning_effort") == "persistent"
-        # An auto connection can acquire a sign-in between checking its settings and resolving credentials.
-        if persistent and kind == "chatgpt":
-            raise PersistentUnavailable()
+        if request.cfg.get("reasoning_effort") in plan_modes.MODES:
+            if not persistent and kind != "chatgpt":
+                raise ModeUnavailable(_providers.ULTRA_HELP)
+            if self.plan_turn.kind is not None and kind != self.plan_turn.kind:
+                raise ModeUnavailable("The active connection changed during the task. Start a new turn.")
+            self.plan_turn.kind = kind
         try:
             out = self.provider.send(request, token, kind)
         except BaseException as exc:
@@ -1155,7 +1165,10 @@ class Agent:
                     and getattr(exc, "status", 200) in (200, 400, 422)
                     and re.search(r"""\bunsupported tool type\s*:\s*['"]?clock\b""", error_detail(exc.body), re.I)):
                 self._check_cancel()
-                raise PersistentUnavailable(getattr(exc, "status", 200)) from None
+                message = "This connection rejected the clock tool. " + _providers.PERSISTENT_HELP
+                raise ModeUnavailable(message, getattr(exc, "status", 200)) from None
+            if isinstance(exc, plan_modes.Unavailable):
+                raise ModeUnavailable(str(exc)) from None
             raise
         out["_latency_s"] = now() - t1
         self._outcome(True, latency_s=round(out["_latency_s"], 3), status=out.get("status"),
@@ -1220,7 +1233,7 @@ class Agent:
     def failure_text(self, exc: ModelError) -> str:
         """A failed model call in words the person can act on: who answered, what it means, the service's own
         message, and what to do; the raw body stays in the call trace."""
-        if isinstance(exc, PersistentUnavailable):
+        if isinstance(exc, ModeUnavailable):
             return exc.body
         from urllib.parse import urlparse
         host = urlparse(str(self.cfg.get("api_base") or "")).hostname or "the service"
@@ -1261,9 +1274,12 @@ class Agent:
         return f"{host} answered HTTP {status}: {detail}"
 
     def call_model(self) -> dict[str, Any]:
-        if self.cfg.get("reasoning_effort") == "persistent" and not _providers.supports_persistent(
-                self.cfg, self.cfg["model"]):
-            raise PersistentUnavailable()
+        cfg = (self._summary_request or self).cfg
+        mode = cfg.get("reasoning_effort")
+        if mode in plan_modes.MODES and not _providers.official_responses(cfg):
+            raise ModeUnavailable(_providers.PERSISTENT_HELP if mode == "persistent" else _providers.ULTRA_HELP)
+        if mode == "persistent" and cfg["model"] != plan_modes.ASTRA:
+            raise ModeUnavailable(_providers.PERSISTENT_HELP)
         force_refresh = refreshed = False
         unreadable = retries = connection_retries = 0
         limit = self._retry_limit("stream_max_retries")
@@ -1398,6 +1414,9 @@ class Agent:
         m["output_tokens"] += out
         m["reasoning_tokens"] += reasoning
         m["cost_usd"] = round(m["cost_usd"] + cost, 6)
+        team = (self.parent or self).team
+        if team is not None:
+            team.bill(cost)
         m["last_context_tokens"] = inp
         self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
@@ -1456,8 +1475,8 @@ class Agent:
                     extra.pop(key, None)
                 request.cfg = {**original_cfg, "max_output_tokens": cap, "mid_turn_steering": "off",
                                "parallel_tool_calls": True, "request_extra": extra}
-                if request.cfg.get("reasoning_effort") == "persistent":
-                    # The summary is a separate, tool-free call. It must not start another 24-hour task.
+                if request.cfg.get("reasoning_effort") in plan_modes.MODES:
+                    # A summary has no tools and must not start another task.
                     request.cfg["reasoning_effort"] = "low"
                 resp = self.call_model()
                 self.account(resp)
@@ -1730,6 +1749,21 @@ class Agent:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
+        self.plan_turn = plan_modes.Turn()
+        try:
+            return self._run_turn(interactive)
+        finally:
+            if self.team is not None:
+                self.team.shutdown()
+                self.team = None
+                self.save_meta()
+
+    def cost_limit_reached(self) -> bool:
+        limit = float(self.cfg.get("max_cost_usd") or 0)
+        team = (self.parent or self).team
+        return bool(limit) and (team.reached(limit) if team else self.meta["cost_usd"] >= limit)
+
+    def _run_turn(self, interactive: bool) -> tuple[str, str]:
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0
@@ -1737,9 +1771,11 @@ class Agent:
         overflow_compacted = False
         while True:
             m = self.meta
+            if self.team is not None:
+                self.team.collect()
             if m["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
                 return "stopped_max_turns", f"max_turns={self.cfg.get('max_turns')} reached"
-            if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
+            if self.cost_limit_reached():
                 return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
             self._check_cancel()
             self.load_transcript_if_edited()
@@ -1751,7 +1787,7 @@ class Agent:
             m["turn"] += 1
             if not overflow_compacted:
                 self.compact_context()
-            if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
+            if self.cost_limit_reached():
                 return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
             if progress is not None:
                 note = progress.note()
@@ -1765,7 +1801,7 @@ class Agent:
                 resp = self.call_model()
             except ModelError as exc:
                 # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
-                if isinstance(exc, PersistentUnavailable):
+                if isinstance(exc, ModeUnavailable):
                     return "error", self.failure_text(exc)
                 if exc.code == "reasoning_deadline_exceeded":
                     return "error", "Persistent reasoning reached its 24-hour deadline."
@@ -1896,6 +1932,15 @@ class Agent:
                     try:
                         if name == "bash":
                             result = self.tool_bash(args, k)
+                        elif (self.plan_turn.kind == "chatgpt" and self.cfg.get("reasoning_effort") == "persistent"
+                              and name in ("clock.curr_time", "clock.sleep")):
+                            result = self.plan_turn.clock(self, name, args)
+                        elif (self.plan_turn.kind == "chatgpt" and self.cfg.get("reasoning_effort") == "ultra"
+                              and self.parent is None and self.plan_turn.effort
+                              and str(name).startswith("freehand_agents.")):
+                            if self.team is None:
+                                self.team = collaboration.Team(self)
+                            result = self.team.call(name.split(".", 1)[1], args)
                         else:
                             result = f"unknown tool {name}"
                     except Cancelled:
@@ -1903,6 +1948,8 @@ class Agent:
                     except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
                         result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
                         self.journal("tool_error", tool=name, error=result[:3000])
+                if str(name).startswith(("clock.", "freehand_agents.")):
+                    self.journal("tool_result", tool=name, text=result[:4000], ok=plan_modes.tool_ok(name, result))
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
                 self.observe("tool_end", name=name, args=args, result=result)
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit

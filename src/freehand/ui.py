@@ -1074,7 +1074,7 @@ class Renderer:
             self.output_lines(body, "" if self.live or ok else status)
             self.last_output = (head, result)
         else:
-            self.result(name, args, False, result.splitlines()[:3])
+            self.result(name, args, providers.plan_modes.tool_ok(str(name), result), result.splitlines()[:3])
 
     def end_group(self) -> None:
         """The run of commands is over: it becomes its summary line (printed now where it could not be drawn live)."""
@@ -1253,7 +1253,7 @@ class Renderer:
                     else f"[exit {r.get('exit_code')}, {float(r.get('duration_s') or 0):.1f}s]")
             self.tool_start("bash", entry["args"])
             self.tool_end("bash", entry["args"], export.bash_output(entry).rstrip("\n") + "\n" + tail)
-        elif k in ("bash", "apply_patch", "view_image"):
+        elif k in ("bash", "apply_patch", "view_image") or k.startswith(("clock.", "freehand_agents.")):
             r = entry.get("result") or {}
             ok = (r.get("exit_code") == 0 and not r.get("killed")) if k == "bash" else r.get("ok", True) is not False
             self.gap("tool")
@@ -2468,8 +2468,8 @@ class Interactive:
         elif cmd == "/effort":
             offered = session.model_efforts(self.agent.cfg)
             model = self.agent.cfg.get("model")
-            if arg == "persistent" and arg not in offered:
-                self.say(providers.PERSISTENT_HELP, "err")
+            if arg in providers.plan_modes.MODES and arg not in offered:
+                self.say(providers.PERSISTENT_HELP if arg == "persistent" else providers.ULTRA_HELP, "err")
                 return None
             if not offered:
                 self.say(f"The reasoning effort of {model} cannot be set.", "dim")
@@ -3120,7 +3120,9 @@ def effort_label(effort: Any, offered: list[str]) -> str:
     if effort == "none":
         return "off"
     if effort == "persistent":
-        return "persistent (up to 24h, may use more tokens)"
+        return "persistent (extended work, may use more tokens)"
+    if effort == "ultra":
+        return "ultra (parallel agents, may use more tokens)"
     return "on" if offered == ["none", "high"] and effort == "high" else str(effort)
 
 

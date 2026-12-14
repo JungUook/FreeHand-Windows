@@ -242,6 +242,8 @@ def validate_persistent(config: dict) -> None:
     for model, options in choices:
         if options.get("reasoning_effort") == "persistent":
             require(providers.supports_persistent(config, model), providers.PERSISTENT_HELP)
+        if options.get("reasoning_effort") == "ultra":
+            require("ultra" in providers.modes(config).get(model, ()), providers.ULTRA_HELP)
 
 
 def validate_advanced(values: dict) -> None:

@@ -1486,7 +1486,7 @@
         custom.setAttribute("aria-label", tr("Model ID", "模型 ID"));
         custom.hidden = true;
         const choose = async (model) => {
-          const reset = p.config.reasoning_effort === "persistent" && model !== currentModel;
+          const reset = isMode(p.config.reasoning_effort) && model !== currentModel;
           await save(p, { model, ...(reset ? { reasoning_effort: null } : {}) });
           if (model && modelsView.pendingDefault === p.id) {
             modelsView.pendingDefault = null;
@@ -1670,12 +1670,13 @@
         const names = { Off: "关闭", On: "开启", Low: "低", Medium: "中", High: "高", "Extra high": "超高", Max: "最高" };
         const efforts = [["", tr("Default", "默认")], ...levels.map((v) => {
           const name = effortName(v, levels);
-          return [v, v === "persistent" ? tr("Persistent (up to 24h)", "持续推理（最长 24 小时）") : tr(name, names[name])];
+          if (v === "ultra") return [v, tr("Ultra (parallel agents)", "多智能体（并行工作）")];
+          return [v, v === "persistent" ? tr("Persistent", "持续推理") : tr(name, names[name])];
         })];
         const thinking = tr("Thinking", "思考强度");
-        const blocked = p.config.reasoning_effort === "persistent" && !levels.includes("persistent");
-        if (blocked) efforts.push(["persistent", tr("Persistent (unavailable)", "持续推理（不可用）")]);
         const saved = p.config.reasoning_effort;
+        const blocked = isMode(saved) && !levels.includes(saved);
+        if (blocked) efforts.push([saved, tr(cap(saved) + " (unavailable)", "当前模式不可用")]);
         const selected = blocked ? saved : saved && levels.length ? fitEffort(saved, levels) : "";
         const effort = select(efforts, selected, guard(async (v) => {
           await save(p, { reasoning_effort: v || null });
@@ -1684,14 +1685,16 @@
         effort.setAttribute("aria-label", thinking);
         if (blocked) effort.selectedOptions[0].disabled = true;
         effort.disabled = !levels.length;
-        const detail = levels.includes("persistent")
-          ? tr("Persistent can work for up to 24 hours and may use more tokens.",
-            "持续推理最长可工作 24 小时，可能会消耗更多令牌。")
-          : blocked || modelOf(p) === view.overview?.persistent_model
-            ? tr("For Persistent, start a new chat with an OpenAI API key connection. API usage is billed separately.",
-              "如需持续推理，请选择使用 OpenAI API 密钥的连接并新建会话。API 用量单独计费。")
-            : levels.length ? tr("How hard the model thinks before it answers.", "模型回答前思考的深度。")
-              : tr("Set by the model", "由模型决定");
+        const detail = blocked
+          ? tr("Choose an effort supported by this connection.", "请选择此连接支持的推理强度。")
+          : levels.includes("ultra")
+            ? tr("Ultra can run parallel agents. Extended work and parallel tasks can increase usage.",
+              "多智能体可并行工作。长时间运行和并行任务可能增加用量。")
+            : levels.includes("persistent")
+              ? tr("Persistent can work for up to 24 hours and may use more tokens.",
+                "持续推理最长可工作 24 小时，可能会消耗更多令牌。")
+              : levels.length ? tr("How hard the model thinks before it answers.", "模型回答前思考的深度。")
+                : tr("Set by the model", "由模型决定");
         rows.push(sub(thinking, detail, effort));
         const more = el("div", "card conn-sub conn-links");
         const advanced = button(tr("Advanced settings", "高级设置"), () => {
@@ -2146,8 +2149,8 @@
         fields.model.placeholder = data.defaults?.models?.[provider.value] || "";
       });
       const effort = entry("reasoning_effort", tr("Reasoning effort", "推理强度"),
-        tr("Use a supported level such as high, xhigh or max. Persistent requires GPT-6.3 Astra and an OpenAI API key.",
-          "填写模型支持的级别，如 high、xhigh 或 max。持续推理需要 GPT-6.3 Astra 和 OpenAI API 密钥。"),
+        tr("Use a supported level, ultra with ChatGPT, or persistent with GPT-6.3 Astra.",
+          "填写模型支持的级别。通过 ChatGPT 可用 ultra，GPT-6.3 Astra 支持 persistent。"),
         data.defaults?.reasoning_effort || "high");
       const tierSelect = (value, inherited = false) => {
         const choices = [["", inherited ? tr("Inherit connection", "继承连接设置")

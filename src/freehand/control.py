@@ -129,7 +129,7 @@ def history(d: Path) -> list[dict[str, Any]]:
             out.append({"type": "turn_end", "status": e["status"], "summary": e["summary"], "at": e.get("ts")})
         elif k == "changes":
             out.append({"type": "changes", "files": e["files"], "commit": e.get("commit"), "to": e.get("to")})
-        elif k in ("bash", "apply_patch", "view_image"):
+        elif k in ("bash", "apply_patch", "view_image") or k.startswith(("clock.", "freehand_agents.")):
             r = e.get("result") or {}
             args = e["args"] if "_truncated" not in e["args"] else {"command": e["args"]["_truncated"]}
             entry = {"type": "tool", "name": k, "args": args, "done": bool(r), "ok": True, "status": "",
@@ -140,6 +140,8 @@ def history(d: Path) -> list[dict[str, Any]]:
                 entry.update(output=clip(export.bash_output(e).rstrip("\n")), ok=ok,
                              status=(f"killed after {took}" if r.get("killed") else took if ok
                                      else f"exit {r.get('exit_code')} · {took}"))
+            elif r and k.startswith(("clock.", "freehand_agents.")):
+                entry.update(output=clip(r.get("text", "")), ok=r.get("ok", True))
             elif not r:
                 entry.update(ok=False, status="stopped" if e.get("stopped") else "no result")
             out.append(entry)
@@ -444,6 +446,8 @@ class Controller:
             output, ok, status = str(data["result"]), True, ""
             if data["name"] == "bash":
                 output, ok, status = ui.bash_parts(output)
+            elif str(data["name"]).startswith(("clock.", "freehand_agents.")):
+                ok = providers.plan_modes.tool_ok(data["name"], output)
             self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status})
         elif kind == "compaction_start":
             self.emit({"type": kind})
@@ -1123,8 +1127,8 @@ class Controller:
             model = self.pending.get("model") or self.agent.cfg.get("model")
             offered = session.model_efforts(self.agent.cfg, model)
             if value not in offered:
-                if value == "persistent":
-                    raise ControlError(providers.PERSISTENT_HELP)
+                if value in providers.plan_modes.MODES:
+                    raise ControlError(providers.PERSISTENT_HELP if value == "persistent" else providers.ULTRA_HELP)
                 raise ControlError(f"{model} takes the effort {ui.efforts_text(offered)}." if offered
                                    else f"The reasoning effort of {model} cannot be set.")
         if key in ("progress_updates", "next_question"):

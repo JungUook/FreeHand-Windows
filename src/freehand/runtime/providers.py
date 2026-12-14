@@ -41,27 +41,38 @@ from typing import Any, Callable, Iterator
 
 try:                                   # imported as freehand.runtime.providers
     from . import auth as _auth
+    from . import collaboration, plan_modes
     from .calltrace import mark_cache_points
 except ImportError:                    # run as a script (container mode)
     import auth as _auth  # noqa: E402
+    import collaboration, plan_modes  # noqa: E402
     from calltrace import mark_cache_points  # noqa: E402
 
 COPILOT = "copilot"
 RESPONSES, ANTHROPIC, CHAT = "openai-responses", "anthropic", "openai-chat"
 
-# ChatGPT sign-in and API keys share a URL, but only the API route offers the hosted clock.
-PERSISTENT_MODEL = "gpt-6.3-astra"
-PERSISTENT_HELP = ("Persistent requires GPT-6.3 Astra and the hosted clock tool, unavailable with ChatGPT sign-in. "
-                   "In Settings > Models, choose an OpenAI API key connection with clock support, or run "
-                   "`freehand login openai --default`. "
-                   "Start a new conversation. API usage is billed separately.")
+PERSISTENT_MODEL = plan_modes.ASTRA
+PERSISTENT_HELP = plan_modes.PERSISTENT_HELP
+ULTRA_HELP = plan_modes.ULTRA_HELP
 TIMING_ITEMS = ("reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output")
 
 
+def official_responses(cfg: dict[str, Any]) -> bool:
+    return ((cfg.get("provider") or RESPONSES) == RESPONSES and not cfg.get("gateway")
+            and str(cfg.get("api_base") or _auth.RESOURCE).rstrip("/") == _auth.RESOURCE
+            and (cfg.get("auth") or "auto") in ("api_key", "auto", "chatgpt"))
+
+
+def modes(cfg: dict[str, Any]) -> dict[str, list[str]]:
+    if not official_responses(cfg):
+        return {}
+    if plan_signs(cfg):
+        return plan_modes.choices()
+    return {PERSISTENT_MODEL: ["persistent"]}
+
+
 def supports_persistent(cfg: dict[str, Any], model: str) -> bool:
-    return (model == PERSISTENT_MODEL and (cfg.get("provider") or RESPONSES) == RESPONSES
-            and not cfg.get("gateway") and str(cfg.get("api_base") or _auth.RESOURCE).rstrip("/") == _auth.RESOURCE
-            and (cfg.get("auth") or "auto") in ("api_key", "auto") and not plan_signs(cfg))
+    return "persistent" in modes(cfg).get(model, [])
 
 
 class StreamFailure(Exception):
@@ -289,11 +300,15 @@ class Responses:
                              "content": it.get("content", []), **({"phase": it["phase"]} if it.get("phase") else {})})
                 text += _text(it.get("content"))
             elif t == "function_call":
-                kept.append({k: it[k] for k in ("type", "id", "call_id", "name", "arguments") if k in it})
+                fields = ("type", "id", "call_id", "namespace", "name", "arguments")
+                kept.append({k: it[k] for k in fields if k in it})
             else:
                 kept.append(it)
-        calls = [{"call_id": it.get("call_id"), "name": it.get("name"), "arguments": it.get("arguments") or "{}"}
-                 for it in resp.get("output") or [] if it.get("type") == "function_call"]
+        calls = []
+        for it in kept:
+            if it.get("type") == "function_call":
+                name = f"{it['namespace']}.{it.get('name')}" if it.get("namespace") else it.get("name")
+                calls.append({"call_id": it.get("call_id"), "name": name, "arguments": it.get("arguments") or "{}"})
         return kept, calls, text
 
     def open_calls(self, items: list[dict[str, Any]]) -> list[str]:
@@ -334,20 +349,36 @@ class Responses:
         return [it for it in items if not (isinstance(it, dict) and it.get("type") == "reasoning"
                                            and not it.get("encrypted_content"))]
 
-    def body(self, agent: Any, plan: bool) -> dict[str, Any]:
+    def body(self, agent: Any, plan: bool, profile: Any = None) -> dict[str, Any]:
         cfg = agent.cfg
         effort = cfg.get("reasoning_effort") or "medium"
-        persistent = effort == "persistent"
-        if persistent and plan:
-            raise ValueError(PERSISTENT_HELP)
-        # Replay the hosted clock and original cutoff in order on every continuation, including after reconnects.
+        hosted = effort == "persistent" and not plan
+        # Hosted timing items are only valid on the API-key route. Namespaced tools use ordinary call pairs.
         items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
-                 for it in self.sendable(agent.items) if persistent or it.get("type") not in TIMING_ITEMS]
+                 for it in self.sendable(agent.items) if hosted or it.get("type") not in TIMING_ITEMS]
+        tools = list(agent.tools)
+        reasoning: dict[str, Any] = {"effort": effort}
+        if hosted:
+            tools.append({"type": "clock"})
+            reasoning = {"experimental": {"persistent": {"deadline": "24h"}}}
+        elif effort in plan_modes.MODES:
+            if not plan or profile is None:
+                raise plan_modes.Unavailable(ULTRA_HELP if effort == "ultra" else PERSISTENT_HELP)
+            if effort == "persistent":
+                reasoning = {"effort": "disabled"}
+                tools.append(plan_modes.CLOCK)
+                *context, reminder = agent.plan_turn.context(profile, self.note)
+                items = [*context, *items, reminder]
+            else:
+                agent.plan_turn.effort = profile
+                reasoning = {"effort": profile}
+                tools.append(collaboration.TOOLS)
+                items.insert(0, self.note(collaboration.GUIDANCE))
         body: dict[str, Any] = {
             "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items,
-            "tools": [*agent.tools, {"type": "clock"}] if persistent else agent.tools,
+            "tools": tools,
             "parallel_tool_calls": bool(cfg.get("parallel_tool_calls", True)),
-            "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}} if persistent else {"effort": effort},
+            "reasoning": reasoning,
             "store": False, "include": ["reasoning.encrypted_content"],
             "stream": bool(cfg.get("stream", True)) or plan,       # a ChatGPT sign-in requires streaming
         }
@@ -363,7 +394,17 @@ class Responses:
 
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
         cfg = agent.cfg
-        body = self.body(agent, kind == "chatgpt")
+        effort = cfg.get("reasoning_effort")
+        profile = None
+        if kind == "chatgpt" and effort in plan_modes.MODES:
+            try:
+                profile = plan_modes.resolve(token, cfg["model"], effort)
+            except urllib.error.HTTPError as exc:
+                raise HTTPStatusError(exc.code, "Unable to load the ChatGPT model list.") from None
+            except (ValueError, OSError) as exc:
+                raise plan_modes.Unavailable("Unable to verify the ChatGPT model list. Try again.") from exc
+            agent._check_cancel()
+        body = self.body(agent, kind == "chatgpt", profile)
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
