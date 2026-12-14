@@ -146,7 +146,9 @@ def test_a_picker_open_during_a_turn_is_drawn_again_as_the_log_grows(tmp_path, m
         wait_until(lambda: (tmp_path / "pid").exists(), what="the command")
         drv.send("/theme\r")
         asked(drv, "Theme")
-        wait_until(lambda: bool(tui._questions), what="the picker to attach")
+        # run_question registers the picker before its event loop starts. Only running pickers redraw.
+        wait_until(lambda: tui._questions and tui._questions[-1].input is drv.inp and tui._questions[-1].is_running,
+                   what="the theme picker to start")
         question = tui._questions[-1]
         seen = []
         monkeypatch.setattr(question, "invalidate", lambda: seen.append(1))

@@ -40,8 +40,14 @@ def terminal_requests(page):
     hold_requests(page, "path.startsWith('/api/workbench/terminal')")
 
 
+def hold_settings_requests(page):
+    # Startup reads the same endpoint after the session opens. Only intercept requests from the dialog.
+    page.wait_for("Object.hasOwn(view, 'notify')")
+    hold_requests(page, "path.startsWith('/api/settings') && !body")
+
+
 def test_settings_responds_immediately_and_can_cancel_a_slow_open(daily):
-    hold_requests(daily, "path.startsWith('/api/settings') && !body")
+    hold_settings_requests(daily)
     click(daily, "#settings")
     assert daily.eval("dialog.open && dialog.classList.contains('settings')")
     assert daily.eval("dialog.textContent.includes('Loading')")
@@ -51,7 +57,7 @@ def test_settings_responds_immediately_and_can_cancel_a_slow_open(daily):
 
 
 def test_settings_failed_load_retries_in_place(daily):
-    hold_requests(daily, "path.startsWith('/api/settings') && !body")
+    hold_settings_requests(daily)
     click(daily, "#settings")
     daily.eval("held[0].reject(new Error('Settings temporarily unavailable'))")
     daily.wait_for("dialog.open && Boolean(dialog.querySelector('.settings-retry'))", timeout=3)
@@ -65,7 +71,7 @@ def test_settings_failed_load_retries_in_place(daily):
 
 
 def test_late_settings_open_cannot_replace_the_latest_page(daily):
-    hold_requests(daily, "path.startsWith('/api/settings') && !body")
+    hold_settings_requests(daily)
     daily.eval("void openSettings('account'); void openSettings('about')")
     daily.eval("held[1].resume()")
     daily.wait_for("Boolean(dialog.querySelector('[data-tab=about].on'))")
