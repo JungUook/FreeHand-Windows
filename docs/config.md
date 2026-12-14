@@ -193,12 +193,20 @@ Fixed levels include `low`, `medium`, `high`, `xhigh` (Extra high) and `max`. So
 Switching models fits the current effort to a supported level. For Chat Completions, `request_extra` remains
 an explicit wire override.
 
-For GPT-6.3 Astra on OpenAI Responses, select **Persistent** or use
-`freehand --model gpt-6.3-astra --effort persistent`.
+For **Persistent**, choose the **OpenAI** API key connection in Settings → Models, make it the default,
+then start a new conversation with GPT-6.3 Astra. API usage is billed separately from ChatGPT.
+In the terminal, `freehand login openai --default` selects the key even if you are signed in with ChatGPT.
+Then run `freehand --model gpt-6.3-astra --effort persistent`.
+
 This opt-in [beta mode](https://developers.openai.com/api/docs/guides/persistent-reasoning)
 uses a hosted clock and a 24-hour deadline in place of a fixed effort. It can consume more tokens.
 Freehand preserves the deadline across tool calls and stops at expiry. Keep the local service running.
+Freehand hides Persistent when [ChatGPT sign-in][plan-tools] is used, including when automatic authentication
+selects the plan. If a saved session uses that route or the API rejects
+`clock`, Freehand stops and explains how to change connections. It never switches credentials or effort on rejection.
 To return to fixed effort, choose a level such as `/effort max`.
+
+[plan-tools]: https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations
 
 ### Progress updates
 

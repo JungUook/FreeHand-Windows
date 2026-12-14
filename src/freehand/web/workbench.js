@@ -1673,18 +1673,25 @@
           return [v, v === "persistent" ? tr("Persistent (up to 24h)", "持续推理（最长 24 小时）") : tr(name, names[name])];
         })];
         const thinking = tr("Thinking", "思考强度");
-        const selected = levels.length ? fitEffort(p.config.reasoning_effort || "high", levels) : "";
-        const effort = select(efforts, p.config.reasoning_effort ? selected : "", guard(async (v) => {
+        const blocked = p.config.reasoning_effort === "persistent" && !levels.includes("persistent");
+        if (blocked) efforts.push(["persistent", tr("Persistent (unavailable)", "持续推理（不可用）")]);
+        const saved = p.config.reasoning_effort;
+        const selected = blocked ? saved : saved && levels.length ? fitEffort(saved, levels) : "";
+        const effort = select(efforts, selected, guard(async (v) => {
           await save(p, { reasoning_effort: v || null });
           toast(tr("Saved", "已保存"));
         }));
         effort.setAttribute("aria-label", thinking);
+        if (blocked) effort.selectedOptions[0].disabled = true;
         effort.disabled = !levels.length;
         const detail = levels.includes("persistent")
           ? tr("Persistent can work for up to 24 hours and may use more tokens.",
             "持续推理最长可工作 24 小时，可能会消耗更多令牌。")
-          : levels.length ? tr("How hard the model thinks before it answers.", "模型回答前思考的深度。")
-            : tr("Set by the model", "由模型决定");
+          : blocked || modelOf(p) === view.overview?.persistent_model
+            ? tr("For Persistent, start a new chat with an OpenAI API key connection. API usage is billed separately.",
+              "如需持续推理，请选择使用 OpenAI API 密钥的连接并新建会话。API 用量单独计费。")
+            : levels.length ? tr("How hard the model thinks before it answers.", "模型回答前思考的深度。")
+              : tr("Set by the model", "由模型决定");
         rows.push(sub(thinking, detail, effort));
         const more = el("div", "card conn-sub conn-links");
         const advanced = button(tr("Advanced settings", "高级设置"), () => {
@@ -2139,8 +2146,8 @@
         fields.model.placeholder = data.defaults?.models?.[provider.value] || "";
       });
       const effort = entry("reasoning_effort", tr("Reasoning effort", "推理强度"),
-        tr("Use a supported level such as high, xhigh or max. GPT-6.3 Astra also accepts persistent (up to 24h).",
-          "填写模型支持的级别，如 high、xhigh 或 max。GPT-6.3 Astra 还支持 persistent（最长 24 小时）。"),
+        tr("Use a supported level such as high, xhigh or max. Persistent requires GPT-6.3 Astra and an OpenAI API key.",
+          "填写模型支持的级别，如 high、xhigh 或 max。持续推理需要 GPT-6.3 Astra 和 OpenAI API 密钥。"),
         data.defaults?.reasoning_effort || "high");
       const tierSelect = (value, inherited = false) => {
         const choices = [["", inherited ? tr("Inherit connection", "继承连接设置")

@@ -241,8 +241,7 @@ def validate_persistent(config: dict) -> None:
     choices = [(config.get("model"), config), *(config.get("model_options") or {}).items()]
     for model, options in choices:
         if options.get("reasoning_effort") == "persistent":
-            require(providers.supports_persistent(config, model),
-                    "Persistent reasoning requires GPT-6.3 Astra on OpenAI Responses.")
+            require(providers.supports_persistent(config, model), providers.PERSISTENT_HELP)
 
 
 def validate_advanced(values: dict) -> None:

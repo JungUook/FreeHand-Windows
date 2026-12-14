@@ -177,6 +177,37 @@ def test_websocket_exhaustion_switches_transport_once(runner):
     assert waits == [.2, .2]
 
 
+@pytest.mark.parametrize("transport", ["websocket", "sse", "http"])
+def test_clock_rejection_stops_persistent_without_retries_or_downgrade(runner, transport):
+    mod, agent, waits, events, sends, script = runner
+    agent.cfg.update(auth="api_key", api_base=mod._auth.RESOURCE, model="gpt-6.3-astra", reasoning_effort="persistent")
+    agent.edited_pending = True
+    agent.items.append({"type": "reasoning", "encrypted_content": "opaque"})
+    original = list(agent.items)
+
+    def reject(agent):
+        agent._last_transport = "websocket" if transport == "websocket" else "http"
+        message = "Unsupported tool type: clock"
+        if transport == "http":
+            return mod._providers.HTTPStatusError(400, message)
+        return mod.StreamFailure(None, json.dumps({"error": {"message": message}}))
+
+    script([reject])
+    status, message = agent.run_turn()
+    assert status == "error" and "Persistent" in message and "clock" in message and "API key" in message
+    assert len(sends) == 1 and not waits and not agent._ws_off
+    assert not any(k in ("retry", "transport_fallback") for k, _ in events)
+    assert agent.cfg["reasoning_effort"] == "persistent" and agent.items == original
+
+
+def test_unrelated_tool_errors_do_not_trigger_clock_guidance(runner):
+    mod, agent, waits, events, sends, script = runner
+    agent.cfg.update(auth="api_key", api_base=mod._auth.RESOURCE, model="gpt-6.3-astra", reasoning_effort="persistent")
+    script([mod._providers.HTTPStatusError(400, "Unsupported tool type: clockwork")])
+    status, message = agent.run_turn()
+    assert status == "error" and "clockwork" in message and "login openai" not in message
+
+
 @pytest.mark.parametrize("error", [ConnectionResetError("stream reset"), ssl.SSLEOFError("stream reset")])
 def test_failure_after_http_headers_uses_stream_retries(runner, error):
     mod, agent, waits, events, sends, script = runner

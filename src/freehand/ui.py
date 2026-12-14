@@ -2468,6 +2468,9 @@ class Interactive:
         elif cmd == "/effort":
             offered = session.model_efforts(self.agent.cfg)
             model = self.agent.cfg.get("model")
+            if arg == "persistent" and arg not in offered:
+                self.say(providers.PERSISTENT_HELP, "err")
+                return None
             if not offered:
                 self.say(f"The reasoning effort of {model} cannot be set.", "dim")
                 return None
@@ -3090,8 +3093,11 @@ def models_key(cfg: dict[str, Any]) -> tuple[str, ...]:
     if gw:
         return ("gateway", str(gw.get("api_base") or ""), str(gw.get("api_key_env") or ""),
                 json.dumps(gw, sort_keys=True))
+    mode = str(cfg.get("auth") or "auto")
+    if mode == "auto" and plan_signs(cfg):
+        mode = "chatgpt"
     return (str(cfg.get("provider") or "openai-responses"), str(cfg.get("api_base") or ""),
-            str(cfg.get("api_key_env") or ""), str(cfg.get("auth") or "auto"))
+            str(cfg.get("api_key_env") or ""), mode)
 
 
 def models_scope(cfg: dict[str, Any]) -> str:

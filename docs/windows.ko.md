@@ -50,14 +50,23 @@ freehand
 대화창에서는 입력란 옆 모델 이름을 눌러 모델과 추론 강도를 고릅니다.
 지원 모델에서는 **Extra high**(`xhigh`)와 **Max**(`max`)를 선택할 수 있습니다.
 
-OpenAI Responses 연결에서 **GPT-6.3 Astra**를 선택하면 **Persistent**도 표시됩니다.
+**Persistent**를 쓰려면 **Settings → Models**에서 **OpenAI** API 키 연결을 기본값으로 선택합니다.
+새 대화를 열고 **GPT-6.3 Astra → Persistent**를 선택하세요. API 사용료는 ChatGPT 구독과 별도로 청구됩니다.
 이 [베타 모드](https://developers.openai.com/api/docs/guides/persistent-reasoning)는 고정 추론 강도 대신
 최대 24시간의 기한을 사용합니다. 토큰 사용량과 비용이 늘 수 있습니다. 작업 중에는 로컬 서비스를 유지하세요.
 기한이 끝나면 자동 연장하지 않고 멈춥니다.
 
+터미널에서 API 키를 직접 입력해 기본 연결을 바꾸려면 다음 명령을 사용합니다.
+
 ```powershell
+freehand login openai --default
 freehand --model gpt-6.3-astra --effort persistent
 ```
+
+ChatGPT 로그인 연결에서는 필수 도구인 `clock`을 사용할 수 없어 Persistent를 선택할 수 없습니다.
+자동 인증이 ChatGPT 로그인을 우선하는 경우도 같습니다. 이전에 저장한 Persistent 설정이 이 연결을 사용하거나
+서버가 `Unsupported tool type: clock`을 반환하면 FreeHand는 작업을 중단하고 연결 변경 방법을 표시합니다.
+API 키나 다른 추론 강도로 자동 전환하지 않습니다. 기존 대화는 시작할 때 선택한 연결을 유지합니다.
 
 터미널에서 `/effort max`를 입력하면 고정 강도로 돌아갑니다.
 

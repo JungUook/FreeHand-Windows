@@ -117,6 +117,9 @@ def save_key(label: str, provider: str | None, name: str, key: str, default: boo
     if provider is None:
         return said + [f'Name it in the settings that use it: "api_key_env": "{name}".'], False
     extra = session.service_settings(service or "", places, model)
+    if service == "openai" and default:
+        # Both routes use the same URL. Leaving this on auto would keep preferring an existing ChatGPT sign-in.
+        extra["auth"] = "api_key"
     settings = session.load_settings()
     current = settings.get("provider") or providers.RESPONSES
     same_service = current == provider and all(settings.get(k) == v for k, v in extra.items() if k != "model")
@@ -1266,7 +1269,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="with --resume or -c: go on in a copy of the session, leaving it as it was")
     parser.add_argument("--model", dest="session_model", help="model for this session")
     parser.add_argument("--effort", dest="session_effort", choices=[*modelmetadata.LEVELS, "persistent"],
-                        help="model-specific reasoning effort or persistent (GPT-6.3 Astra, up to 24 hours)")
+                        help="model-specific effort or persistent (GPT-6.3 Astra, OpenAI API key, up to 24 hours)")
     parser.add_argument("--provider", choices=list(providers.PROVIDERS),
                         help="the model API: OpenAI Responses (default; ChatGPT sign-in or OPENAI_API_KEY), Anthropic "
                              "(ANTHROPIC_API_KEY), Copilot (official SDK), or OpenAI-compatible Chat Completions "
@@ -1412,6 +1415,9 @@ def main(argv: list[str] | None = None) -> int:
                                    overrides={k: v for k, v in overrides.items() if k != "reasoning_effort"})
         offered = session.model_efforts(probe)
         if args.session_effort not in offered:
+            if args.session_effort == "persistent":
+                print(providers.PERSISTENT_HELP, file=sys.stderr)
+                return 2
             print(f"{probe.get('model')} takes the reasoning effort {', '.join(offered)}." if offered else
                   f"The reasoning effort of {probe.get('model')} cannot be set.", file=sys.stderr)
             return 2

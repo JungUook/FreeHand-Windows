@@ -28,9 +28,9 @@ def open_models(page):
     page.wait_for("Boolean(document.querySelector('[data-section=models] input[aria-label=\"Default model\"]'))")
 
 
-def open_astra_connection(client, chrome_page):
+def open_astra_connection(client, chrome_page, mode="chatgpt"):
     session.save_setting("model", "gpt-6.3-astra")
-    session.save_setting("auth", "chatgpt")
+    session.save_setting("auth", mode)
     chrome_page.navigate(server.address(client.httpd, client.hub))
     chrome_page.wait_for("Boolean(view.overview) && Boolean(window.freehandWorkbench)")
     chrome_page.eval("void openSettings('account')")
@@ -59,7 +59,7 @@ def test_native_model_options_have_opaque_contrasting_colours_in_both_themes(cli
 
 
 def test_settings_and_composer_offer_astra_reasoning_and_drop_persistent_on_switch(client, chrome_page):
-    open_astra_connection(client, chrome_page)
+    open_astra_connection(client, chrome_page, "api_key")
     page = chrome_page
     picker = "document.querySelector('#dialog .conn-sub select[aria-label=Thinking]')"
     page.wait_for("Boolean(document.querySelector('#dialog .conn-sub select[aria-label=Model]'))")
@@ -81,6 +81,26 @@ def test_settings_and_composer_offer_astra_reasoning_and_drop_persistent_on_swit
     assert page.eval("effortNow()") == "high"
     page.eval("$('model').click()")
     assert page.eval(f"Boolean({mode})") is False
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_chatgpt_astra_shows_api_key_guidance_without_selectable_persistent(client, chrome_page, saved):
+    if saved:
+        session.save_setting("reasoning_effort", "persistent")
+    page = chrome_page
+    open_astra_connection(client, page)
+    picker = "document.querySelector('#dialog .conn-sub select[aria-label=Thinking]')"
+    page.wait_for(f"Boolean({picker})")
+    assert page.eval(f"[...{picker}.options].filter(o => !o.disabled).map(o => o.value)") == [
+        "", "low", "medium", "high", "xhigh", "max"]
+    assert page.eval(f"{picker}.closest('.conn-sub').innerText.includes('OpenAI API key')")
+    if saved:
+        assert page.eval(f"{picker}.value") == "persistent"
+        assert page.eval("view.overview.reasoning_effort") == "persistent"
+    page.eval("$('dialog').close(); $('model').click()")
+    page.wait_for("Boolean(document.querySelector('.pop.models .efforts'))")
+    assert page.eval("document.querySelector('.pop.models .efforts').innerText.includes('OpenAI API key')")
+    assert not page.eval("Boolean(document.querySelector('.pop.models .persistent'))")
 
 
 def fill(page, label, value):

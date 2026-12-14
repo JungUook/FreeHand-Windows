@@ -60,10 +60,74 @@ def test_persistent_is_opt_in_and_limited_to_openai_responses(client, monkeypatc
     assert session.fit_effort("persistent", []) == "high"
 
 
-@pytest.mark.parametrize("plan", [True, False])
-def test_persistent_replays_timing_phase_and_encrypted_reasoning_without_fixed_effort(plan):
+@pytest.mark.parametrize("mode", ["chatgpt", "auto"])
+def test_chatgpt_sign_in_cannot_offer_or_send_persistent(tmp_path, monkeypatch, capsys, mode):
+    monkeypatch.setattr(auth.Store, "has_login", lambda self: True)
+    monkeypatch.setattr(auth.Store, "access_token", lambda *a: pytest.fail("must not refresh a plan sign-in"))
+    session.save_setting("model", ASTRA)
+    session.save_setting("auth", mode)
+    cfg = session.new_config(tmp_path, interactive=True)
+    assert agent.plan_signs(cfg)
+    assert session.model_efforts(cfg) == ["low", "medium", "high", "xhigh", "max"]
+    assert "persistent" not in connections.overview()["items"][0]["efforts"]
+    assert "persistent" in session.model_efforts({**cfg, "auth": "api_key"})
+    monkeypatch.setattr(cli, "run_print", lambda *a, **kw: pytest.fail("must not send a request"))
+    assert cli.main(["--model", ASTRA, "--effort", "persistent", "-p", "hi"]) == 2
+    assert "login openai --default" in capsys.readouterr().err
+
+    # A saved choice from before the upgrade must not silently spend tokens at a different effort.
+    session.save_setting("reasoning_effort", "persistent")
+    assert session.new_config(tmp_path, interactive=True)["reasoning_effort"] == "persistent"
+    h = make_session(tmp_path, auth.RESOURCE, model=ASTRA, auth=mode, reasoning_effort="persistent")
+    run = agent.Agent(h)
+    monkeypatch.setattr(providers.Responses, "send", lambda *a: pytest.fail("must not contact OpenAI"))
+    assert run.run() == 1
+    message = meta(h)["finish_summary"]
+    assert "clock" in message and "API key" in message and "HTTP 400" not in message
+    assert run.cfg["reasoning_effort"] == "persistent" and run.cfg["auth"] == mode
+
+
+def test_persistent_respects_explicit_api_key_selection_with_an_existing_sign_in(tmp_path, monkeypatch):
+    monkeypatch.setattr(auth.Store, "has_login", lambda self: True)
+    monkeypatch.setattr(auth.Store, "set_api_key", lambda *a: None)
+    monkeypatch.setattr(cli, "read_secret", lambda *a: "unused")
+    assert cli.main(["login", "openai", "--default"]) == 0
+    cfg = session.new_config(tmp_path, interactive=True, overrides={"model": ASTRA})
+    assert cfg["auth"] == "api_key" and not agent.plan_signs(cfg)
+    assert "persistent" in session.model_efforts(cfg)
+
+
+def test_persistent_picker_follows_auto_credentials_and_rejects_stale_selections(client, monkeypatch):
+    session.save_setting("model", ASTRA)
+    before = client.request("/api/state")[1]
+    assert before["persistent_available"]
+    sid = wb.create(client)
+    monkeypatch.setattr(auth.Store, "has_login", lambda self: True)
+    after = client.request("/api/state")[1]
+    assert not after["persistent_available"] and after["models_scope"] != before["models_scope"]
+    url = f"/api/sessions/{sid}/config"
+    status, error = client.request(url, {"key": "reasoning_effort", "value": "persistent"})
+    assert status == 409 and "API key" in str(error)
+    assert wb.post(client, "advanced", values={"model_options": {ASTRA: {"reasoning_effort": "persistent"}}})[0] == 400
+    assert session.read_settings().get("reasoning_effort") != "persistent"
+    assert client.request(url, {"key": "reasoning_effort", "value": "max"})[0] == 200
+
+
+def test_persistent_checks_the_credential_resolved_at_send_time(tmp_path, monkeypatch):
+    h = make_session(tmp_path, auth.RESOURCE, model=ASTRA, reasoning_effort="persistent")
+    run = agent.Agent(h)
+    run.start()
+    monkeypatch.setattr(run, "credentials", lambda refresh: (None, "chatgpt"))
+    monkeypatch.setattr(run.provider, "send", lambda *a: pytest.fail("must not send with plan credentials"))
+    with pytest.raises(agent.ModelError, match="clock"):
+        run.call_model()
+
+
+def test_persistent_replays_timing_phase_and_encrypted_reasoning_without_fixed_effort():
     api = providers.Responses()
     a = _dummy_agent(ASTRA, effort="persistent")
+    with pytest.raises(ValueError, match="clock"):
+        api.body(a, True)
     assert providers.stall_timeout(a) == 86400 and providers.response_timeout(a) == 300
     timing = [{"type": "reasoning_deadline", "id": "rd_1", "deadline": "2027-01-01T00:00:00Z", "reason": "activated"},
               {"type": "current_time_reminder", "id": "ctr_1", "current_time": "2026-12-31T00:01:00Z"},
@@ -75,7 +139,7 @@ def test_persistent_replays_timing_phase_and_encrypted_reasoning_without_fixed_e
     assert len(calls) == 1 and calls[0]["name"] == "bash"
     a.items = [*items, api.tool_result(calls[0]["call_id"], "ok")]
     for _ in range(2):
-        body = api.body(a, plan)
+        body = api.body(a, False)
         assert body["reasoning"] == {"experimental": {"persistent": {"deadline": "24h"}}}
         assert body["tools"] == [*a.tools, {"type": "clock"}] and len(a.tools) == 1
         assert body["store"] is False and body["include"] == ["reasoning.encrypted_content"]
@@ -84,9 +148,10 @@ def test_persistent_replays_timing_phase_and_encrypted_reasoning_without_fixed_e
         assert body["input"][5]["phase"] == "commentary"
     a.cfg["reasoning_effort"] = "max"
     assert providers.stall_timeout(a) == 300 * providers.KEEPALIVE_GRACE
-    fixed = api.body(a, plan)
+    fixed = api.body(a, False)
     assert fixed["reasoning"] == {"effort": "max"} and fixed["tools"] == a.tools
     assert fixed["input"][0]["type"] == "reasoning" and a.items[:4] == timing
+    assert api.body(a, True) == fixed
 
 
 def test_persistent_deadline_stops_without_retry_or_tool_execution(tmp_path, monkeypatch):

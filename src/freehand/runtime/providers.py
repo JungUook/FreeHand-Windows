@@ -49,14 +49,19 @@ except ImportError:                    # run as a script (container mode)
 COPILOT = "copilot"
 RESPONSES, ANTHROPIC, CHAT = "openai-responses", "anthropic", "openai-chat"
 
-# Persistent is an alternative to fixed effort. Only the Responses API hosts the required clock.
+# ChatGPT sign-in and API keys share a URL, but only the API route offers the hosted clock.
 PERSISTENT_MODEL = "gpt-6.3-astra"
+PERSISTENT_HELP = ("Persistent requires GPT-6.3 Astra and the hosted clock tool, unavailable with ChatGPT sign-in. "
+                   "In Settings > Models, choose an OpenAI API key connection with clock support, or run "
+                   "`freehand login openai --default`. "
+                   "Start a new conversation. API usage is billed separately.")
 TIMING_ITEMS = ("reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output")
 
 
 def supports_persistent(cfg: dict[str, Any], model: str) -> bool:
     return (model == PERSISTENT_MODEL and (cfg.get("provider") or RESPONSES) == RESPONSES
-            and not cfg.get("gateway") and str(cfg.get("api_base") or _auth.RESOURCE).rstrip("/") == _auth.RESOURCE)
+            and not cfg.get("gateway") and str(cfg.get("api_base") or _auth.RESOURCE).rstrip("/") == _auth.RESOURCE
+            and (cfg.get("auth") or "auto") in ("api_key", "auto") and not plan_signs(cfg))
 
 
 class StreamFailure(Exception):
@@ -333,6 +338,8 @@ class Responses:
         cfg = agent.cfg
         effort = cfg.get("reasoning_effort") or "medium"
         persistent = effort == "persistent"
+        if persistent and plan:
+            raise ValueError(PERSISTENT_HELP)
         # Replay the hosted clock and original cutoff in order on every continuation, including after reconnects.
         items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
                  for it in self.sendable(agent.items) if persistent or it.get("type") not in TIMING_ITEMS]
@@ -1930,6 +1937,22 @@ def key_env(cfg: dict[str, Any], provider: Any) -> str | None:
         return str(named)
     own = str(provider.api_base or "").rstrip("/")
     return provider.api_key_env if own and str(cfg.get("api_base") or own).rstrip("/") == own else None
+
+
+def plan_signs(cfg: dict[str, Any]) -> bool:
+    """Use the same credential decision for capability checks and sending. In auto mode only OpenAI's own
+    Responses URL can get the ChatGPT sign-in, and an explicitly named custom key takes priority."""
+    if (cfg.get("provider") or RESPONSES) != RESPONSES:
+        return False
+    mode = cfg.get("auth") or "auto"
+    if mode != "auto":
+        return mode == "chatgpt"
+    if str(cfg.get("api_base") or Responses.api_base).rstrip("/") != Responses.api_base.rstrip("/"):
+        return False
+    env = cfg.get("api_key_env")
+    if env and env != Responses.api_key_env and api_key(str(env)):
+        return False
+    return _auth.Store().has_login()
 
 
 def api_key(env_name: str | None) -> str | None:

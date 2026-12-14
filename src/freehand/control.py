@@ -24,7 +24,7 @@ from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
 
-from freehand.runtime import filelock as fcntl
+from freehand.runtime import filelock as fcntl, providers
 
 OUTPUT_MAX = 20000            # characters of a command's output sent to an interface; the whole is in the session
 TAIL_EVERY_S = 0.2            # how often a running command's output file is read for the interface
@@ -651,7 +651,7 @@ class Controller:
         pending, self.pending = self.pending, {}
         for key, value in sorted(pending.items(), key=lambda kv: kv[0] != "model"):    # the effort is the model's
             if key == "reasoning_effort":
-                value = session.fit_effort(value, session.model_efforts(self.agent.cfg))
+                value = session.fit_effort(value, session.model_efforts(self.agent.cfg), self.agent.cfg.get("model"))
             try:
                 self.configure(key, value)
             except ControlError as exc:
@@ -1123,6 +1123,8 @@ class Controller:
             model = self.pending.get("model") or self.agent.cfg.get("model")
             offered = session.model_efforts(self.agent.cfg, model)
             if value not in offered:
+                if value == "persistent":
+                    raise ControlError(providers.PERSISTENT_HELP)
                 raise ControlError(f"{model} takes the effort {ui.efforts_text(offered)}." if offered
                                    else f"The reasoning effort of {model} cannot be set.")
         if key in ("progress_updates", "next_question"):

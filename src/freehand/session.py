@@ -273,8 +273,12 @@ def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]
     return list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
 
 
-def fit_effort(effort: Any, efforts: list[str]) -> Any:
+def fit_effort(effort: Any, efforts: list[str], model: str | None = None) -> Any:
     """The offered level nearest to *effort*, a higher one on a tie; thinking is never turned off in its place."""
+    if effort == "persistent" and model == providers.PERSISTENT_MODEL:
+        # Credentials may have changed since this choice was saved. Let the runtime explain the mismatch
+        # instead of silently running the same model at a different effort.
+        return effort
     if effort == "persistent" and effort not in efforts:
         effort = DEFAULT_CONFIG["reasoning_effort"]
     if not efforts or effort in efforts:
@@ -300,7 +304,7 @@ def model_changes(config: dict[str, Any], model: str) -> dict[str, Any]:
         if not changed.get("context_window"):
             changed["context_window"] = context_window(model)
     effort = changed.get("reasoning_effort", config.get("reasoning_effort"))
-    fitted = fit_effort(effort, model_efforts({**config, **changed}, model))
+    fitted = fit_effort(effort, model_efforts({**config, **changed}, model), model)
     if fitted != effort:
         changed["reasoning_effort"] = fitted
     return changed
@@ -329,7 +333,7 @@ def save_session_setting(config: dict[str, Any], key: str, value: Any) -> None:
                 return
         data[key] = value
         if key == "model" and data.get("reasoning_effort") == "persistent":
-            data["reasoning_effort"] = fit_effort("persistent", model_efforts(config, value))
+            data["reasoning_effort"] = fit_effort("persistent", model_efforts(config, value), value)
         sync_connection(data)
         write_settings(data)
 
@@ -580,7 +584,7 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     config.update(model_changes(config, model))
     config.update(overrides or {})
     config.setdefault("context_window", context_window(str(config["model"])) if config.get("model") else None)
-    config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
+    config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config), config["model"])
     # Last, once the address is settled: the provider's own key only goes to the provider's own address.
     config["api_key_env"] = providers.key_env(config, providers.get(config.get("provider")))
     return config

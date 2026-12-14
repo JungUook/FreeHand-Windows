@@ -65,6 +65,7 @@ except ImportError:                    # run as a script (container mode): its o
 StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamInterrupted
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
 image_mime = _providers.image_mime
+plan_signs = _providers.plan_signs
 
 VERSION = "0.1.5"
 H = Path(os.environ.get("FREEHAND_SESSION", "/freehand"))
@@ -577,6 +578,14 @@ class ModelError(Exception):
                 or bool(UNPAIRED.search(message)))
 
 
+class PersistentUnavailable(ModelError):
+    """A capability mismatch. Retrying, changing transports or repairing the transcript cannot add a tool."""
+
+    def __init__(self, status: int = 0):
+        reason = "This connection rejected the clock tool. " if status else ""
+        super().__init__(status, reason + _providers.PERSISTENT_HELP)
+
+
 def image_input_error(body: str) -> bool:
     """Some gateways report image validation as an HTTP 200 stream with an unknown error code."""
     return bool(re.search(r"input_image image_url normalization error|\binvalid_image(?:_[a-z]+)?\b|"
@@ -686,24 +695,6 @@ class SessionBusy(RuntimeError):
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
-def plan_signs(cfg: dict[str, Any]) -> bool:
-    """Whether the ChatGPT sign-in signs this config's calls. Only OpenAI's own address gets it, and not when the
-    config names a key of its own (`--api-key-env`): a gateway or a local server set as api_base must never be sent
-    the person's ChatGPT token. auth "chatgpt" asks for it outright."""
-    if str(cfg.get("provider") or _providers.RESPONSES) != _providers.RESPONSES:
-        return False
-    mode = str(cfg.get("auth") or "auto")
-    if mode != "auto":
-        return mode == "chatgpt"
-    default = _providers.get(_providers.RESPONSES)
-    if str(cfg.get("api_base") or default.api_base).rstrip("/") != default.api_base.rstrip("/"):
-        return False
-    env = cfg.get("api_key_env")
-    if env and env != default.api_key_env and _providers.api_key(str(env)):
-        return False
-    return _auth.Store().has_login()
-
-
 class Agent:
     # Session metadata can retain an older version after an upgrade.
     user_agent = f"freehand/{VERSION}"
@@ -1149,12 +1140,22 @@ class Agent:
         self._pending_summaries = []
         self._response_started = False
         self._last_transport = "http"
+        request = self._summary_request or self
+        persistent = request.cfg.get("reasoning_effort") == "persistent"
+        # An auto connection can acquire a sign-in between checking its settings and resolving credentials.
+        if persistent and kind == "chatgpt":
+            raise PersistentUnavailable()
         try:
-            out = self.provider.send(self._summary_request or self, token, kind)
+            out = self.provider.send(request, token, kind)
         except BaseException as exc:
             self._outcome(False, latency_s=round(now() - t1, 3), error_type=type(exc).__name__,
                           status=getattr(exc, "status", None), code=getattr(exc, "code", None),
                           error=str(getattr(exc, "body", None) or exc))
+            if (persistent and isinstance(exc, (StreamFailure, _providers.HTTPStatusError))
+                    and getattr(exc, "status", 200) in (200, 400, 422)
+                    and re.search(r"""\bunsupported tool type\s*:\s*['"]?clock\b""", error_detail(exc.body), re.I)):
+                self._check_cancel()
+                raise PersistentUnavailable(getattr(exc, "status", 200)) from None
             raise
         out["_latency_s"] = now() - t1
         self._outcome(True, latency_s=round(out["_latency_s"], 3), status=out.get("status"),
@@ -1219,6 +1220,8 @@ class Agent:
     def failure_text(self, exc: ModelError) -> str:
         """A failed model call in words the person can act on: who answered, what it means, the service's own
         message, and what to do; the raw body stays in the call trace."""
+        if isinstance(exc, PersistentUnavailable):
+            return exc.body
         from urllib.parse import urlparse
         host = urlparse(str(self.cfg.get("api_base") or "")).hostname or "the service"
         detail = error_detail(exc.body) if exc.status else exc.body
@@ -1260,7 +1263,7 @@ class Agent:
     def call_model(self) -> dict[str, Any]:
         if self.cfg.get("reasoning_effort") == "persistent" and not _providers.supports_persistent(
                 self.cfg, self.cfg["model"]):
-            raise ModelError(400, "Persistent reasoning requires GPT-6.3 Astra on OpenAI Responses.")
+            raise PersistentUnavailable()
         force_refresh = refreshed = False
         unreadable = retries = connection_retries = 0
         limit = self._retry_limit("stream_max_retries")
@@ -1762,6 +1765,8 @@ class Agent:
                 resp = self.call_model()
             except ModelError as exc:
                 # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
+                if isinstance(exc, PersistentUnavailable):
+                    return "error", self.failure_text(exc)
                 if exc.code == "reasoning_deadline_exceeded":
                     return "error", "Persistent reasoning reached its 24-hour deadline."
                 if exc.status == 400 and re.search(
