@@ -11,8 +11,6 @@ import time
 from pathlib import Path
 
 import pytest
-from prompt_toolkit.key_binding import KeyPress
-from prompt_toolkit.keys import Keys
 from rich.console import Console
 
 from fakes import FakeResponses, call, developer_texts, load_runtime, make_session, say, transcript
@@ -460,15 +458,8 @@ def test_esc_esc_rewinds_the_conversation_and_the_files_to_before_a_message(tmp_
         drv.turn("first message")
         drv.turn("second message")
         assert (work / "made.txt").exists()
-        if os.name == "nt":
-            # Win32PipeInput has a VT parser. Send the real keys in its application's input context.
-            drv.send("\x1b\x1b")
-        else:
-            for _ in range(2):                              # a lone Esc from a pipe waits for more input: press it
-                app = drv.app.prompt.app
-                app.loop.call_soon_threadsafe(lambda: (app.key_processor.feed(KeyPress(Keys.Escape)),
-                                                       app.key_processor.process_keys()))
-                time.sleep(0.3)
+        # Let the prompt read both keys in its own application session on every platform.
+        drv.send("\x1b\x1b")
         wait_until(lambda: not drv.app.prompt.app.is_running, what="the rewind list")
         time.sleep(0.5)
         drv.send("\r")                                  # the newest message is selected

@@ -122,7 +122,10 @@ def test_native_browser_and_editor_actions_are_explicit_and_type_checked(client,
     monkeypatch.setattr(server, 'sys', SimpleNamespace(platform='win32'))
     opened = []
     monkeypatch.setattr(server.os, 'startfile', opened.append, raising=False)
-    assert client.request(at, body)[0] == 200
+    with monkeypatch.context() as env:
+        env.delenv('SystemRoot', raising=False)
+        assert client.request(at, body)[0] == 200
+        assert client.request(at, {'path': path, 'action': 'reveal'})[0] == 409
     assert opened == [data['preview_url']]
     monkeypatch.setattr(server, 'sys', SimpleNamespace(platform='darwin'))
     seen = []

@@ -214,29 +214,30 @@ def linked_file_action(path: Path, action: str, *, browser_url: str = "", editor
     if action == "editor" and (not info["can_edit"] or editor not in ("code", "cursor", "windsurf", "zed")):
         raise ApiError(415, "Choose a supported editor and a text or code file.")
     target = browser_url if action == "browser" else str(path)
-    if action == "editor":
-        apps = {"code": "Visual Studio Code", "cursor": "Cursor", "windsurf": "Windsurf", "zed": "Zed"}
-        # GUI installations on macOS need not install the optional shell command.
-        args = ["/usr/bin/open", "-a", apps[editor], str(path)] if sys.platform == "darwin" else [editor, str(path)]
-    elif sys.platform == "darwin":
-        args = ["/usr/bin/open", *({"reveal": ["-R"], "preview": ["-a", "Preview"]}.get(action, [])), target]
-    elif sys.platform == "win32":
-        args = [str(Path(os.environ["SystemRoot"]) / "explorer.exe"), "/select,", str(path)]
-    else:
-        args = ["xdg-open", str(path.parent) if action == "reveal" else target]
     try:
-        if sys.platform == "win32" and action in ("open", "browser"):
-            os.startfile(target)
-            return
-        if sys.platform == "win32" and action == "reveal":
-            explorer = args[0]
+        if action == "editor":
+            apps = {"code": "Visual Studio Code", "cursor": "Cursor", "windsurf": "Windsurf", "zed": "Zed"}
+            # GUI installations on macOS need not install the optional shell command.
+            args = ["/usr/bin/open", "-a", apps[editor], str(path)] if sys.platform == "darwin" else [editor, str(path)]
+            if sys.platform == "win32":
+                from freehand.windows_tools import open_editor
+                open_editor(args)
+                return
+        elif sys.platform == "darwin":
+            args = ["/usr/bin/open", *({"reveal": ["-R"], "preview": ["-a", "Preview"]}.get(action, [])), target]
+        elif sys.platform == "win32":
+            if action in ("open", "browser"):
+                os.startfile(target)
+                return
+            root = Path(os.environ.get("SystemRoot", ""))
+            if not root.is_absolute():
+                raise OSError("Missing Windows system directory")
+            explorer = str(root / "explorer.exe")
             subprocess.Popen(f'"{explorer}" /select,"{path}"', executable=explorer,
                              creationflags=subprocess.CREATE_NO_WINDOW)
             return
-        if sys.platform == "win32" and action == "editor":
-            from freehand.windows_tools import open_editor
-            open_editor(args)
-            return
+        else:
+            args = ["xdg-open", str(path.parent) if action == "reveal" else target]
         # Paths are absolute, separate argv entries: spaces, quotes and shell syntax are just filename characters.
         result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, timeout=10)
