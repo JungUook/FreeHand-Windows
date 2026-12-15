@@ -69,6 +69,7 @@ COMMAND_GROUPS = [
     ("Model", {
         "/model": "switch the model",
         "/effort": "reasoning effort, among those the model takes",
+        "/fast": "toggle Fast for this session (on, off, status, reset)",
         "/usage": "this session's tokens and cost (and your ChatGPT plan's page)",
     }),
     ("Setup", {
@@ -215,7 +216,8 @@ def footer_parts(agent: Agent) -> tuple[str, str]:
     after = []
     if cost_text(agent, long=False) and m.get("cost_usd", 0) >= 0.01:
         after.append(cost_text(agent, long=False))
-    return f"{cfg.get('model')} · {cfg.get('reasoning_effort')}", " · ".join(after)
+    fast = " · Fast" if providers.request_tier(cfg, False) in ("fast", "priority") else ""
+    return f"{cfg.get('model')} · {cfg.get('reasoning_effort')}{fast}", " · ".join(after)
 
 
 def key_text(env: str) -> str:
@@ -870,6 +872,8 @@ class Renderer:
             self.retry(data)
         elif kind == "transport_fallback":
             self.retry({"reason": data["message"], "detail": data.get("detail", ""), "wait_s": 0}, fallback=True)
+        elif kind == "tier_notice":
+            self.notice(data["message"], "warn")
         elif kind == "stream":
             self.retrying, self.heard = None, True
             event, d = data["event"], data["data"]
@@ -1312,6 +1316,7 @@ class Interactive:
         self.worker: threading.Thread | None = None
         self.busy = False
         self.stopping = False
+        self._snapshot_stop = threading.Event()
         self.quit_requested = False
         self.turns_started = 0
         self.turn_t0 = 0.0
@@ -1490,6 +1495,7 @@ class Interactive:
     def interrupt(self) -> None:
         if self.busy:
             self.stopping = True
+            self._snapshot_stop.set()
             self.refresh()
             self.agent.cancel()
 
@@ -1897,6 +1903,7 @@ class Interactive:
 
     def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None) -> None:
         self.agent.reset_cancel()
+        self._snapshot_stop = threading.Event()
         self.busy, self.stopping, self.quit_requested = True, False, False
         self.turns_started += 1
         self.turn_t0 = time.time()
@@ -1907,7 +1914,7 @@ class Interactive:
                 message: str | None = text
                 attached = images or []
                 while message:
-                    if not self.send(message, attached):
+                    if not self.send(message, attached) or self.stopping:
                         break
                     attached = []
                     with self.queue_lock:
@@ -2000,8 +2007,9 @@ class Interactive:
                 self.save_messages(self.messages()
                                    + [{"items": at, "commit": commit, "text": asked[:4000], "time": sent}])
         # the snapshot of the files is taken while the model is first called: commands wait for it, the model does not
+        stop = self._snapshot_stop
         ready = self.snaps.checkpoint_async(tui.fit((asked.strip().splitlines() or [""])[0], 80), record,
-                                            lock=self.snap_lock)
+                                            lock=self.snap_lock, stop=stop)
         self._last_snap = ready
         self.agent.tools_gate = ready
         parts = []
@@ -2030,6 +2038,7 @@ class Interactive:
         try:
             status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
         except (Cancelled, KeyboardInterrupt):
+            stop.set()
             self.agent.tools_gate = None
             self._said = ""
             self.wait_stage(cut=True)
@@ -2037,22 +2046,29 @@ class Interactive:
             self.return_pending()
             return False
         except SessionBusy as exc:
-            ready.wait()
+            stop.set()
             self.agent.tools_gate = None
             self.wait_stage(cut=True)
             self.renderer.settle(finished=False)
             self.renderer.close_turn(Text(str(exc), style="err"))
             return False
         except Exception as exc:  # noqa: BLE001
-            ready.wait()
+            stop.set()
             self.agent.tools_gate = None
             self.wait_stage(cut=True)
             self.renderer.settle(finished=False)
             self.renderer.close_turn(Text(f"error: {exc!r}", style="err"))
             return False
-        ready.wait()
         self.agent.tools_gate = None
-        self.finish_snapshot()
+        while not ready.wait(.05) and not stop.is_set():
+            pass
+        if not stop.is_set():
+            with self.snaps.cancellable(stop):
+                self.finish_snapshot()
+        if stop.is_set():
+            self.wait_stage(cut=True)
+            self.renderer.interrupted()
+            return False
         if self.snaps.disabled and not self.snap_warned:
             self.renderer.notice(self.snaps.disabled, "warn")
             self.snap_warned = True
@@ -2465,6 +2481,34 @@ class Interactive:
                              f"{effort_label(self.agent.cfg.get('reasoning_effort'), offered)} "
                              f"({arg} takes {efforts_text(offered)})", "dim")
             self.say(f"Model: {self.agent.cfg['model']}")
+        elif cmd == "/fast":
+            cfg = self.agent.cfg
+            fast = providers.request_tier(cfg, plan_signs(cfg)) in ("fast", "priority")
+            if arg == "status":
+                try:
+                    models = providers.fast_models(cfg, check=True)
+                except providers.plan_modes.Unavailable as exc:
+                    self.say(str(exc), "err")
+                    return None
+                support = "supported" if cfg["model"] in (models or []) else "unavailable"
+                self.say(f"Fast {'on' if fast else 'off'} · {support} for {cfg['model']}")
+                last = self.agent.meta.get("last_speed") or {}
+                if last.get("model") == cfg["model"]:
+                    self.say(f"Last Fast request · {last.get('tier') or 'tier not reported'}")
+                return None
+            speed = {"": "standard" if fast else "fast", "on": "fast", "off": "standard", "reset": "inherit"}.get(arg)
+            if not speed:
+                self.say("Use /fast, /fast on, /fast off, /fast status or /fast reset.", "err")
+                return None
+            try:
+                session.validate_speed(cfg, cfg["model"], speed)
+            except providers.plan_modes.Unavailable as exc:
+                self.say(str(exc), "err")
+                return None
+            self.set_session_config("session_speed", speed)
+            self.say({"fast": "Fast requested for this session. Usage may increase.",
+                      "standard": "Standard speed for this session.",
+                      "inherit": "Restored the saved processing tier."}[speed])
         elif cmd == "/effort":
             offered = session.model_efforts(self.agent.cfg)
             model = self.agent.cfg.get("model")
@@ -3131,11 +3175,13 @@ def efforts_text(offered: list[str]) -> str:
     return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} or {names[-1]}"
 
 
-def models_reply(cfg: dict[str, Any]) -> dict[str, Any]:
+def models_reply(cfg: dict[str, Any], *, check_fast: bool = False) -> dict[str, Any]:
     """A model list for the browser (the connection's saved list when it has one), with the reasoning efforts each
     listed model takes at this service."""
     models = offered_models(cfg)
+    speed = session.speed_info(cfg, check=check_fast)
     return {"models": models, "current": cfg.get("model"), "models_scope": models_scope(cfg),
+            **({"speed": speed} if speed is not None else {}),
             "efforts": {name: session.model_efforts(cfg, name) for name in models if isinstance(name, str)}}
 
 

@@ -16,6 +16,7 @@ function conversationTimeline(log, beforeJump) {
   rail.hidden = preview.hidden = true;
   log.after(rail, preview);
   let turns = [], active = -1, shape = "", anchor = null, frame = 0, closeTimer = 0, dirty = true;
+  const number = (i) => Number(turns[i].node.dataset.n ?? i) + 1;
   // Pixel pitch of a dot and of a bar (kept in step with app.css), and the most height the rail may take: a short
   // column reads as one control, where marks spread over the whole window read as scattered noise.
   const DOT = 10, BAR = 16, REACH = 168;
@@ -64,13 +65,14 @@ function conversationTimeline(log, beforeJump) {
     preview.replaceChildren(make("div", "timeline-title", first.text));
     const meta = make("div", "timeline-meta");
     if (start === end) {
-      meta.append(make("span", "", `${start + 1} of ${turns.length}`), make("span", "", date(first)));
+      meta.append(make("span", "", `${number(start)} of ${number(turns.length - 1)}`), make("span", "", date(first)));
     } else {
       const day = date(first, { month: "short", day: "numeric" });
       const lastDay = date(last, { month: "short", day: "numeric" });
       const range = first.at && last.at ? `${day}, ${time(first)} – `
         + `${day === lastDay ? "" : lastDay + ", "}${time(last)} · ` : "";
-      meta.textContent = `${range}${end - start + 1} turns · ${start + 1}–${end + 1} of ${turns.length}`;
+      meta.textContent = `${range}${end - start + 1} turns · ${number(start)}–${number(end)}`
+        + ` of ${number(turns.length - 1)}`;
     }
     preview.append(meta);
     if (start !== end) {
@@ -78,9 +80,9 @@ function conversationTimeline(log, beforeJump) {
       for (let i = start; i <= end; i++) {
         const row = make("button", "timeline-row");
         row.type = "button";
-        row.append(make("span", "timeline-time", time(turns[i]) || `${i + 1}`),
+        row.append(make("span", "timeline-time", time(turns[i]) || `${number(i)}`),
           make("span", "timeline-excerpt", turns[i].text));
-        row.setAttribute("aria-label", `Turn ${i + 1}: ${turns[i].text}`);
+        row.setAttribute("aria-label", `Turn ${number(i)}: ${turns[i].text}`);
         row.addEventListener("click", () => jump(i));
         list.append(row);
       }
@@ -94,8 +96,8 @@ function conversationTimeline(log, beforeJump) {
     button.type = "button";
     button.dataset.start = start;
     button.dataset.end = end;
-    button.setAttribute("aria-label", start === end ? `Turn ${start + 1}: ${turns[start].text}`
-      : `Turns ${start + 1}–${end + 1}: ${turns[start].text}`);
+    button.setAttribute("aria-label", start === end ? `Turn ${number(start)}: ${turns[start].text}`
+      : `Turns ${number(start)}–${number(end)}: ${turns[start].text}`);
     button.setAttribute("aria-controls", preview.id);
     button.setAttribute("aria-expanded", "false");
     button.addEventListener("mouseenter", () => show(button, start, end));

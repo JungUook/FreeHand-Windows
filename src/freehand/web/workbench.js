@@ -2156,21 +2156,31 @@
         const choices = [["", inherited ? tr("Inherit connection", "继承连接设置")
           : tr("Unspecified (server default)", "未指定（跟随服务端）")],
         ["default", tr("Standard (default)", "标准（default）")],
-        ["priority", tr("Priority (fast mode)", "优先（priority）")],
+        ["priority", tr("Fast (priority)", "快速（priority）")],
         ["auto", tr("Automatic (auto)", "自动（auto）")], ["flex", "Flex (flex)"],
         ["fast", "Fast (fast)"], ["ultrafast", "Ultrafast (ultrafast)"], ["scale", "Scale (scale)"]];
         // Preserve explicit values from newer APIs or compatible services when editing other settings.
         if (value && !choices.some(([key]) => key === value)) choices.push([value, value]);
-        return select(choices, value || "");
+        const picker = select(choices, value || "");
+        const showFast = () => {
+          const plan = authentication.value === "chatgpt";
+          const alias = picker.querySelector('option[value="fast"]');
+          picker.querySelector('option[value="priority"]').hidden = plan && picker.value === "fast";
+          alias.hidden = plan && picker.value !== "fast";
+          alias.textContent = plan ? tr("Fast (sent as priority)", "快速（以 priority 发送）") : "Fast (fast)";
+        };
+        authentication.addEventListener("change", showFast);
+        picker.addEventListener("change", showFast);
+        showFast();
+        return picker;
       };
       const tier = tierSelect(values.service_tier);
       tier.setAttribute("aria-label", tr("Processing tier", "处理档位"));
       fields.service_tier = tier;
       const tierCard = card(tr("Processing tier", "处理档位"), tr(
-        "Unspecified sends no tier. Model and effort stay unchanged. Availability and pricing depend on the service; "
-          + "Priority/Fast can cost more. ChatGPT plan support is not confirmed. Applies to new conversations only.",
-        "未指定时不发送档位，不改变模型和推理强度。支持情况和计费由服务决定，优先处理可能费用更高；"
-          + "ChatGPT 订阅支持情况尚未确认。保存后仅影响新会话。"), tier);
+        "ChatGPT sends Fast as priority on supported models. Fast can use more credits. "
+          + "Unspecified sends no tier. Applies to new conversations only.",
+        "ChatGPT 在支持的模型上以 priority 发送快速模式，可能消耗更多额度。未指定时不发送档位。保存后仅影响新会话。"), tier);
       const tierRows = [tierCard];
       const showTiers = () => {
         for (const row of tierRows) row.hidden = provider.value !== "openai-responses";

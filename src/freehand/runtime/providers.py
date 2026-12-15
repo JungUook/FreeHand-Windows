@@ -75,6 +75,38 @@ def supports_persistent(cfg: dict[str, Any], model: str) -> bool:
     return "persistent" in modes(cfg).get(model, [])
 
 
+# The API key /models response has IDs only. Restrict the shortcut to the published Fast pricing table.
+# https://developers.openai.com/api/docs/pricing (2026-12-14). ChatGPT uses its own authenticated catalog.
+API_FAST = ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna")
+
+
+def fast_models(cfg: dict[str, Any], *, check: bool = False) -> list[str] | None:
+    """None means unverified. Rendering a session never starts a catalog request or refreshes credentials."""
+    if not official_responses(cfg):
+        return []
+    if not plan_signs(cfg):
+        return list(API_FAST)
+    store = _auth.Store()
+    catalog = plan_modes.cached((store.active() or {}).get("access_token"))
+    if catalog is None and check:
+        try:
+            catalog = plan_modes.load_catalog(store.access_token())
+        except (_auth.AuthError, OSError, ValueError, plan_modes.Unavailable):
+            raise plan_modes.Unavailable("Could not check Fast. Check your ChatGPT sign-in and try again.") from None
+    return None if catalog is None else [model for model, entry in catalog.items() if entry.get("fast")]
+
+
+def request_tier(cfg: dict[str, Any], plan: bool) -> str | None:
+    """A session override leaves the connection and per-model tiers intact for Reset."""
+    speed = cfg.get("session_speed")
+    if speed == "fast":
+        return "priority"
+    if speed == "standard":
+        return None if plan else "default"
+    tier = cfg.get("service_tier")
+    return "priority" if plan and tier == "fast" else tier
+
+
 class StreamFailure(Exception):
     """The stream reported a failure (`response.failed` or an `error` event) after the HTTP 200."""
 
@@ -382,8 +414,9 @@ class Responses:
             "store": False, "include": ["reasoning.encrypted_content"],
             "stream": bool(cfg.get("stream", True)) or plan,       # a ChatGPT sign-in requires streaming
         }
-        if cfg.get("service_tier") is not None:
-            body["service_tier"] = cfg["service_tier"]
+        tier = request_tier(cfg, plan)
+        if tier is not None:
+            body["service_tier"] = tier
         if cfg.get("reasoning_summary"):
             body["reasoning"]["summary"] = cfg["reasoning_summary"]
         if cfg.get("prompt_cache_key", True):
@@ -396,9 +429,15 @@ class Responses:
         cfg = agent.cfg
         effort = cfg.get("reasoning_effort")
         profile = None
-        if kind == "chatgpt" and effort in plan_modes.MODES:
+        fast = cfg.get("session_speed") == "fast"
+        if fast and (not official_responses(cfg) or (kind != "chatgpt" and cfg["model"] not in API_FAST)):
+            raise plan_modes.Unavailable("Fast is unavailable on this connection or model. Select Standard.")
+        if kind == "chatgpt" and (effort in plan_modes.MODES or fast):
             try:
-                profile = plan_modes.resolve(token, cfg["model"], effort)
+                if fast:
+                    plan_modes.resolve(token, cfg["model"], "fast")
+                if effort in plan_modes.MODES:
+                    profile = plan_modes.resolve(token, cfg["model"], effort)
             except urllib.error.HTTPError as exc:
                 raise HTTPStatusError(exc.code, "Unable to load the ChatGPT model list.") from None
             except (ValueError, OSError) as exc:

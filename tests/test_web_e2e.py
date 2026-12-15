@@ -582,8 +582,12 @@ def test_web_e2e_stress_session_scroll_ime_and_responsive_layout(tmp_path, isola
                 f.write(json.dumps({"ts": ts + i * 3 + 1, "kind": "assistant",
                                     "text": heavy_md.format(i=i)}) + "\n")
                 f.write(json.dumps({"ts": ts + i * 3 + 2, "kind": "turn_end"}) + "\n")
+        c.mine()  # The fixture is already on disk. Do not replay it as an external edit while scrolling.
 
         chrome_page.navigate(f"{server.address(httpd, hub)}#{c.dir.name}")
+        chrome_page.wait_for("Boolean(log.querySelector('.say') && log.querySelector('.older-history'))")
+        assert chrome_page.eval("log.querySelectorAll('.say:not(.think)').length < 25")
+        chrome_page.eval("log.querySelector('.older-history').click()")
         chrome_page.wait_for("document.querySelectorAll('.say:not(.think)').length >= 25", timeout=15)
 
         # 1. Zero horizontal overflow across desktop, split-screen, and narrow viewports; narrow Settings scrolls.
@@ -822,6 +826,37 @@ def test_web_e2e_up_and_down_go_through_sent_messages_and_back_to_the_draft(tmp_
         assert chrome_page.eval(value) == "second\nmessage"
         assert not chrome_page.exceptions, f"JS exceptions: {chrome_page.exceptions}"
     finally:
+        httpd.shutdown()
+        httpd.server_close()
+        srv.close()
+
+
+def test_web_stop_after_reply_with_pending_checkpoint(tmp_path, isolated_home, chrome_page, monkeypatch):
+    from freehand import snapshots
+
+    entered, release = threading.Event(), threading.Event()
+
+    def slow(self, label):
+        entered.set()
+        release.wait(20)
+
+    monkeypatch.setattr(snapshots.Snapshots, "checkpoint", slow)
+    srv = FakeResponses([[say("completed before Git")]])
+    httpd = _serve_page(tmp_path, srv, chrome_page)
+    try:
+        _type(chrome_page, "a quick message")
+        _press(chrome_page, "Enter", 13)
+        assert entered.wait(5)
+        chrome_page.wait_for("view.state?.busy && log.textContent.includes('completed before Git')")
+        _type(chrome_page, "keep this draft")
+        _press(chrome_page, "Enter", 13)
+        chrome_page.wait_for("!view.sending && view.state.queued.includes('keep this draft')")
+        chrome_page.eval("void Promise.all(Array.from({length: 8}, () => api(at('changes'))))")
+        _press(chrome_page, "Escape", 27)
+        chrome_page.wait_for("!view.state.busy && !view.state.stopping && input.value === 'keep this draft'", 5)
+        assert len(srv.requests) == 1 and not chrome_page.exceptions
+    finally:
+        release.set()
         httpd.shutdown()
         httpd.server_close()
         srv.close()

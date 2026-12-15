@@ -48,6 +48,124 @@ def response(*items):
     return {"output": list(items), "status": "completed", "usage": {"input_tokens": 10, "output_tokens": 2}}
 
 
+def test_fast_catalog_is_account_scoped_and_independent_of_effort(monkeypatch):
+    cfg = {"model": MODEL, "auth": "chatgpt", "api_base": auth.RESOURCE}
+    monkeypatch.setattr(auth.Store, "active", lambda self: {"access_token": "offline"})
+    plan_modes.remember("offline", [
+        dict(entry(), service_tiers=[{"id": "priority", "name": "Fast"}]),
+        {"slug": "legacy", "additional_speed_tiers": ["fast"]},
+        {"slug": "other", "service_tiers": [{"id": "ultrafast"}], "additional_speed_tiers": ["fast"]},
+        {"slug": "hidden", "visibility": "hide", "service_tiers": [{"id": "priority"}]},
+    ])
+    assert providers.fast_models(cfg) == [MODEL, "legacy"]
+    assert "fast" not in session.model_efforts(cfg)
+    assert providers.fast_models(dict(cfg, api_base="https://invalid.example/v1")) == []
+    monkeypatch.setattr(auth.Store, "active", lambda self: {"access_token": "other"})
+    assert providers.fast_models(cfg) is None
+
+
+def test_queued_fast_survives_catalog_expiry_then_rechecks_on_send(tmp_path, monkeypatch):
+    session.save_setting("auth", "chatgpt")
+    session.save_setting("model", MODEL)
+    monkeypatch.setattr(auth.Store, "active", lambda self: {"access_token": "offline"})
+    plan_modes.remember("offline", [dict(entry(), service_tiers=[{"id": "priority"}])])
+    c = control.Controller(session.create(tmp_path, interactive=True), tmp_path)
+    try:
+        c.busy = True
+        c.configure("session_speed", "fast")
+        assert c.pending == {"session_speed": "fast"} and "session_speed" not in c.agent.cfg
+        c.busy = False
+        monkeypatch.setattr(plan_modes, "_catalog", None)
+        with monkeypatch.context() as patch:
+            patch.setattr(auth, "get_json", lambda *a, **k: pytest.fail("network call under the worker lock"))
+            assert c.apply_pending() is None
+        assert c.agent.cfg["session_speed"] == "fast"
+        status, text = c.agent.submit("check again")
+        assert status == "error" and "Fast" in text
+    finally:
+        c.closed = True
+
+
+def test_terminal_fast_is_local_and_can_be_reset(tmp_path, monkeypatch):
+    import io
+    from rich.console import Console
+    from freehand import ui
+
+    session.save_setting("model", MODEL)
+    session.save_setting("auth", "chatgpt")
+    session.save_setting("service_tier", "flex")
+    before = session.read_settings()
+    monkeypatch.setattr(auth.Store, "active", lambda self: {"access_token": "offline"})
+    plan_modes.remember("offline", [dict(entry(), service_tiers=[{"id": "priority"}])])
+    output = io.StringIO()
+    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, console=Console(file=output))
+    app.command("/fast")
+    assert "Fast" in ui.footer_parts(app.agent)[0]
+    app.command("/fast status")
+    assert "Fast on" in output.getvalue() and "supported" in output.getvalue()
+    app.command("/fast")
+    assert providers.request_tier(app.agent.cfg, True) is None
+    app.command("/fast reset")
+    assert providers.request_tier(app.agent.cfg, True) == "flex"
+    assert before == session.read_settings()
+
+
+def test_fast_session_rechecks_before_inference_and_keeps_inherited_tier(tmp_path, monkeypatch):
+    run = runner(tmp_path, "low", session_speed="fast", service_tier="flex")
+    status, text = run.submit("unavailable")
+    assert status == "error" and "Fast" in text
+    plan_modes.remember("offline", [dict(entry(), service_tiers=[{"id": "priority"}])])
+    sent = []
+
+    def post(agent, url, headers, body, reader):
+        sent.append(body.get("service_tier"))
+        return dict(response(say("ok")), service_tier="default")
+
+    monkeypatch.setattr(providers, "_post", post)
+    for speed in ("fast", "standard", "inherit"):
+        run.cfg["session_speed"] = speed
+        assert run.submit("hello") == ("replied", "ok")
+        if speed == "fast":
+            assert run.meta["last_speed"] == {"model": MODEL, "tier": "default"}
+    assert sent == ["priority", None, "flex"]
+    assert run.cfg["service_tier"] == "flex"
+
+
+@pytest.mark.parametrize("mode", ["persistent", "ultra", "low"])
+def test_fast_is_priority_and_reports_actual_standard_once_per_turn(tmp_path, monkeypatch, mode):
+    run = runner(tmp_path, mode, service_tier="fast")
+    events, sent = [], []
+    run.observer = lambda kind, data: events.append(kind)
+    first = [response(tool("clock", "curr_time", 1))] if mode == "persistent" else []
+    first.append(response(say("ok")))
+    answers = iter([*first, response(say("again"))])
+
+    def post(agent, url, headers, body, reader):
+        sent.append(body)
+        return dict(next(answers), service_tier="default" if len(sent) <= len(first) else "priority")
+
+    monkeypatch.setattr(providers, "_post", post)
+    assert run.submit("hello") == ("replied", "ok")
+    assert run.submit("hello again") == ("replied", "again")
+    assert events.count("tier_notice") == 1
+    assert all(body["service_tier"] == "priority" for body in sent)
+    assert run.cfg["service_tier"] == "fast"
+
+
+def test_plan_tier_stream_rejection_never_retries_or_downgrades(tmp_path, monkeypatch):
+    run = runner(tmp_path, service_tier="fast")
+    sent = []
+
+    def post(agent, url, headers, body, reader):
+        sent.append(body["service_tier"])
+        raise providers.StreamFailure(None, '{"error":{"message":"Unsupported service_tier: priority"}}')
+
+    monkeypatch.setattr(providers, "_post", post)
+    status, message = run.submit("hello")
+    assert status == "error" and "rejected the processing tier" in message
+    assert sent == ["priority"]
+
+
 def test_plan_clock_round_trip_and_mode_switch(tmp_path, monkeypatch):
     run = runner(tmp_path)
     sent = []

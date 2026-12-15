@@ -291,6 +291,25 @@ def fit_effort(effort: Any, efforts: list[str], model: str | None = None) -> Any
     return min(choices, key=lambda e: (abs(levels.index(e) - at), -levels.index(e)))
 
 
+def speed_info(cfg: dict[str, Any], *, check: bool = False) -> dict[str, Any] | None:
+    """Only expose picker data. No connection details or plan instructions leave the server."""
+    if not providers.official_responses(cfg):
+        return None
+    return {"mode": cfg.get("session_speed") or "inherit", "tier": cfg.get("service_tier"),
+            "default": (cfg.get("model_defaults") or {}).get("service_tier", cfg.get("service_tier")),
+            "overrides": {model: row["service_tier"] for model, row in (cfg.get("model_options") or {}).items()
+                          if isinstance(row, dict) and row.get("service_tier")},
+            "models": providers.fast_models(cfg, check=check), "plan": providers.plan_signs(cfg)}
+
+
+def validate_speed(cfg: dict[str, Any], model: str, value: Any) -> None:
+    if not providers.official_responses(cfg) or value not in ("fast", "standard", "inherit"):
+        raise providers.plan_modes.Unavailable("Choose Fast, Standard or Reset on an OpenAI Responses connection.")
+    if value == "fast":
+        if model not in (providers.fast_models(cfg, check=True) or []):
+            raise providers.plan_modes.Unavailable(f"Fast is unavailable for {model} on this connection.")
+
+
 def model_changes(config: dict[str, Any], model: str) -> dict[str, Any]:
     """Only explicitly configured per-model options override connection defaults. An effort the model does not take
     becomes the nearest one it does."""
@@ -307,6 +326,8 @@ def model_changes(config: dict[str, Any], model: str) -> dict[str, Any]:
             changed["context_window"] = context_window(model)
     effort = changed.get("reasoning_effort", config.get("reasoning_effort"))
     fitted = fit_effort(effort, model_efforts({**config, **changed}, model), model)
+    if config.get("session_speed") == "fast" and model not in (providers.fast_models(config) or []):
+        changed["session_speed"] = "standard"
     if fitted != effort:
         changed["reasoning_effort"] = fitted
     return changed

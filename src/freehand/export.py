@@ -87,11 +87,11 @@ def _known_calls(d: Path) -> dict[str, Any]:
     return out
 
 
-def timeline(d: Path) -> Iterator[dict[str, Any]]:
+def timeline(d: Path, events: list[dict[str, Any]] | None = None) -> Iterator[dict[str, Any]]:
     """Entries: user, shared, assistant, reasoning, bash, apply_patch, view_image, finish, edit, interrupt, refusal,
     changes, step, turn_end. A rewind (Esc Esc) takes back everything from the message it went back before."""
     out: list[dict[str, Any]] = []
-    for e in _timeline(d):
+    for e in _timeline(d, events):
         if e["kind"] != "rewind":
             out.append(e)
             continue
@@ -101,10 +101,10 @@ def timeline(d: Path) -> Iterator[dict[str, Any]]:
     yield from out
 
 
-def _timeline(d: Path) -> Iterator[dict[str, Any]]:
+def _timeline(d: Path, events: list[dict[str, Any]] | None = None) -> Iterator[dict[str, Any]]:
     pending: dict[str, Any] | None = None
-    known = _known_calls(d)
-    for ev in journal(d):
+    known = None
+    for ev in journal(d) if events is None else events:
         kind = ev.get("kind")
         if kind in ("user", "interrupt", "assistant", "rewind") and pending:   # a tool call that never got a result
             pending["stopped"] = kind == "interrupt"
@@ -119,13 +119,18 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
                        "images": int(ev.get("images") or 0), "ts": ev.get("ts")}
         elif kind == "assistant":
             text = str(ev.get("text", ""))
-            whole = known.get("text:" + text) if len(text) == OLD_TEXT_CUT else None
+            if len(text) == OLD_TEXT_CUT and known is None:
+                known = _known_calls(d)
+            whole = known.get("text:" + text) if known and len(text) == OLD_TEXT_CUT else None
             yield {"kind": "assistant", "text": whole or text, "partial": len(text) == OLD_TEXT_CUT and not whole,
                    "ts": ev.get("ts")}
         elif kind == "tool_call":
             if pending:
                 yield pending
-            args = _args(str(ev.get("args") or ""), known)
+            raw = str(ev.get("args") or "")
+            if known is None and len(raw) == 3000:
+                known = _known_calls(d)
+            args = _args(raw, known)
             if ev.get("tool") == "finish":          # sessions recorded while the model ended a task with finish
                 pending = None
                 yield {"kind": "finish", "summary": str(args.get("summary", "")), "partial": bool(args.get("_partial")),

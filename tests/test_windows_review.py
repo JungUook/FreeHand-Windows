@@ -176,7 +176,7 @@ def test_initial_add_renews_timeout_on_progress(project, monkeypatch):
 
     child.__enter__.return_value = child
     child.communicate.side_effect = communicate
-    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: child)
+    monkeypatch.setattr(shellenv, "launch", lambda *a, **kw: child)
     assert snaps._populate(["git", "add"], {}).stdout == "ok"
     child.kill.assert_not_called()
 

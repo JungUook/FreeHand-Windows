@@ -239,7 +239,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
                             "every turn of the session to the same prompt cache",
         "reasoning_effort": "model-specific level, Ultra on ChatGPT, or Persistent for GPT-6.3 Astra",
         "reasoning_summary": "auto | concise | detailed: ask for reasoning summaries to show the person; null = none",
-        "service_tier": "openai-responses: processing tier sent unchanged, e.g. priority; null = omit the field",
+        "service_tier": "openai-responses: processing tier; ChatGPT sends fast as priority; null = omit the field",
         "progress_updates": "progress instructions and bounded silence reminders; interactive sessions default to true",
         "max_output_tokens": "cap on output tokens per model call; null = no cap",
         "parallel_tool_calls": "whether the model may emit several tool calls in one turn (they run in order)",
@@ -1148,6 +1148,7 @@ class Agent:
         self._response_started = False
         self._last_transport = "http"
         request = self._summary_request or self
+        tier = _providers.request_tier(request.cfg, kind == "chatgpt")
         persistent = request.cfg.get("reasoning_effort") == "persistent"
         if request.cfg.get("reasoning_effort") in plan_modes.MODES:
             if not persistent and kind != "chatgpt":
@@ -1161,6 +1162,13 @@ class Agent:
             self._outcome(False, latency_s=round(now() - t1, 3), error_type=type(exc).__name__,
                           status=getattr(exc, "status", None), code=getattr(exc, "code", None),
                           error=str(getattr(exc, "body", None) or exc))
+            if (kind == "chatgpt" and tier
+                    and isinstance(exc, (StreamFailure, _providers.HTTPStatusError))
+                    and getattr(exc, "status", 200) in (200, 400, 422)
+                    and re.search(r"\bunsupported service_tier\b|\bservice_tier\b.*\bnot supported\b",
+                                  error_detail(exc.body), re.I)):
+                self._check_cancel()
+                raise ModeUnavailable("ChatGPT rejected the processing tier. " + error_detail(exc.body)) from None
             if (persistent and isinstance(exc, (StreamFailure, _providers.HTTPStatusError))
                     and getattr(exc, "status", 200) in (200, 400, 422)
                     and re.search(r"""\bunsupported tool type\s*:\s*['"]?clock\b""", error_detail(exc.body), re.I)):
@@ -1171,6 +1179,18 @@ class Agent:
                 raise ModeUnavailable(str(exc)) from None
             raise
         out["_latency_s"] = now() - t1
+        if not self._compacting and self.provider.name == _providers.RESPONSES:
+            if tier in ("fast", "priority"):
+                actual = out.get("service_tier")
+                self.meta["last_speed"] = {"model": request.cfg["model"],
+                                           "tier": actual if actual in ("fast", "priority", "default") else None}
+                if actual == "default" and not self.plan_turn.fast_notice:
+                    self.plan_turn.fast_notice = True
+                    message = "Fast was requested. The service reported Standard processing for this response."
+                    self.log(message)
+                    self.observe("tier_notice", message=message)
+            else:
+                self.meta.pop("last_speed", None)
         self._outcome(True, latency_s=round(out["_latency_s"], 3), status=out.get("status"),
                       output=out.get("output"), usage=out.get("usage"),
                       **{k: out[k] for k in ("incomplete_details", "refusal", "stop_reason") if out.get(k)})
@@ -1421,6 +1441,7 @@ class Agent:
         self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
         self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
+                     **({"service_tier": resp["service_tier"]} if resp.get("service_tier") else {}),
                      **({"purpose": "compaction"} if self._compacting else {}),
                      status=resp.get("status"), input_tokens=inp, cached_tokens=cached,
                      cache_write_tokens=written,

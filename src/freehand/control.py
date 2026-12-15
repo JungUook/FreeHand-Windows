@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import export, hooks, inputs, session, ui
+from freehand.history_pages import HistoryIndex, Page, StalePage
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
@@ -85,19 +86,24 @@ def edit_event(data: dict[str, Any], you: bool) -> dict[str, Any]:
             "tokens_before": before, "tokens_after": after}
 
 
-def history(d: Path) -> list[dict[str, Any]]:
+def history(d: Path, page: Page | None = None) -> list[dict[str, Any]]:
     """The session so far as the events an interface shows, from its journal. "at" is when each happened, where the
     journal says: how long a turn took is read from it."""
     out: list[dict[str, Any]] = []
-    asked = 0
+    asked = page.first if page else 0
     # the images sent with each message, stored in order: matched to the messages by when they were sent (a rewound
     # message keeps its images in the folder, so counting the messages shown would go wrong after a rewind)
-    stored = iter(export.stored_images(d))
+    stored = export.stored_images(d) if not page or page.images else []
+    offset = 0
     pictures: dict[Any, list[str]] = {}
-    for ev in export.journal(d):
+    for ev in page.events if page else export.journal(d):
         if ev.get("kind") == "user" and int(ev.get("images") or 0):
-            pictures[ev.get("ts")] = [p.name for p in (next(stored, None) for _ in range(int(ev["images"]))) if p]
-    for e in export.timeline(d):
+            if page:
+                offset = page.images[ev.get("ts")]
+            end = offset + int(ev["images"])
+            pictures[ev.get("ts")] = [p.name for p in stored[offset:end]]
+            offset = end
+    for e in export.timeline(d, page.events if page else None):
         k = e["kind"]
         if k == "user":
             entry = {"type": "user", "text": e["text"], "queued": bool(e.get("queued")), "images": e.get("images", 0),
@@ -195,6 +201,7 @@ said_item = ui.said_item
 class Controller:
     def __init__(self, session_dir: Path, cwd: Path) -> None:
         self.dir, self.cwd = session_dir, cwd
+        self.history_index = HistoryIndex(session_dir)
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
         self.agent.observer = self.observe
@@ -207,6 +214,7 @@ class Controller:
         self.lock = threading.RLock()
         self.busy = False
         self.stopping = False
+        self._snapshot_stop = threading.Event()
         self._interrupted_event: dict[str, Any] | None = None
         self.worker: threading.Thread | None = None
         self.queued: list[str] = []
@@ -299,6 +307,7 @@ class Controller:
                 "elsewhere": bool(self.elsewhere and not self.busy),
                 "pinned": bool(info.get("pinned")), "archived": bool(info.get("archived")),
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
+                "speed": session.speed_info(cfg), "last_speed": m.get("last_speed"),
                 "efforts": session.model_efforts(cfg, self.pending.get("model") or cfg.get("model")),
                 "compaction": cfg.get("compaction"), "progress_updates": cfg.get("progress_updates") is True,
                 "next_question": cfg.get("next_question") is True, "suggestion_turn": self.suggestion_turn,
@@ -388,6 +397,16 @@ class Controller:
         """What this process wrote to the journal is not another's work."""
         self.journal_size = self._journal_size()
 
+    def history_page(self, before: str | None = None) -> dict[str, Any]:
+        try:
+            page = self.history_index.page(before)
+        except StalePage:
+            raise ControlError("This conversation changed. Reopen it to see the updated history.") from None
+        parent = page.parent
+        continuation = ({"n": page.first - 1, "text": export.user_text(parent.get("text", "")),
+                         "at": parent.get("ts")} if parent else None)
+        return {"history": history(self.dir, page), "before": page.before, "continuation": continuation}
+
     def watch(self) -> None:
         """Follow another process's turn: when the journal grows while nothing runs here, the page gets the session
         again as it now is ("external"), with whether that turn still runs; once it ends, this agent takes up its
@@ -407,7 +426,7 @@ class Controller:
                 if self.busy or self.closed:
                     continue
                 try:
-                    shown = history(self.dir)
+                    page = self.history_page()
                 except (OSError, ValueError):      # a line half written as it was read: looked at again next time
                     continue
                 self.invalidate_suggestion(persist=False)
@@ -416,9 +435,11 @@ class Controller:
                 if not now:
                     self.agent.sync()
                     self.fresh = self.fresh and not self.agent.items
-                asks = [e for e in shown if e["type"] == "user" and not e.get("queued")]
+                asks = [e for e in page["history"] if e["type"] == "user" and not e.get("queued")]
+                if not asks and page["continuation"]:
+                    asks.append(page["continuation"])
                 self.elsewhere_since = ((asks[-1].get("at") if asks else None) or time.time()) if now else None
-                self.emit({"type": "external", "state": self.state(), "history": shown, "done": was and not now})
+                self.emit({"type": "external", "state": self.state(), **page, "done": was and not now})
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "model_call":
@@ -469,6 +490,8 @@ class Controller:
         elif kind == "transport_fallback":
             self._said = ""
             self.emit({"type": kind, **data})
+        elif kind == "tier_notice":
+            self.emit({"type": kind, "message": data["message"]})
 
     def follow_output(self) -> None:
         """While a command runs, pass on what it prints. The runtime writes a command's output to a file of its own
@@ -545,6 +568,7 @@ class Controller:
                 raise ControlError(problem)
             self.invalidate_suggestion()
             self.agent.reset_cancel()
+            self._snapshot_stop = threading.Event()
             self.stopping = False
             self.busy = True
             self.asked_at = time.time()
@@ -610,6 +634,8 @@ class Controller:
                 if not self.turn(message, images):
                     break
                 with self.lock:
+                    if self.stopping:
+                        break
                     leftovers = self.agent.take_pending(limit=1)
                     message, parts = leftovers[0] if leftovers else (None, [])
                     mode = "steer"
@@ -633,19 +659,27 @@ class Controller:
                 self.mine()
                 self.busy = False
                 self.stopping = False
-                if self.deferred:
-                    # A failed turn must not silently discard the follow-ups it never started.
-                    self.emit({"type": "returned", "texts": [text for text, _ in self.deferred],
-                               "images": [{"name": name, "data": base64.b64encode(data).decode("ascii"),
-                                           "url": (image_part(data) or {}).get("image_url")}
-                                          for _, images in self.deferred for name, data in images]})
+                # Drain under the same lock as send(), including messages received during cancellation.
+                stopped, self._interrupted_event = self._interrupted_event, None
+                pending = self.agent.take_pending()
+                if pending or self.deferred or stopped is not None:
+                    texts = [text for text, _ in pending] + [text for text, _ in self.deferred]
+                    returned = [{"name": "image", "data": p["image_url"].split(",", 1)[1], "url": p["image_url"]}
+                                for _, parts in pending for p in parts]
+                    returned.extend({"name": name, "data": base64.b64encode(data).decode("ascii"),
+                                     "url": (image_part(data) or {}).get("image_url")}
+                                    for _, pictures in self.deferred for name, data in pictures)
+                    if stopped is not None:
+                        # Only typed messages go back to the input. not_sent includes shared ! output too.
+                        stopped.update(not_sent=texts, give_back=list(self.queued), returned_images=returned)
+                    else:
+                        self.emit({"type": "returned", "texts": texts, "images": returned})
                 self.queued.clear()
                 self.waiting.clear()
                 self.deferred.clear()
                 problem = self.apply_pending()
                 state = self.state()
                 # A visible "Stopped" receipt must mean rewind is safe, not that cleanup is still busy.
-                stopped, self._interrupted_event = self._interrupted_event, None
                 if stopped is not None:
                     self.emit({**stopped, "state": state})
                 self.emit({"type": "idle", "state": state, **({"problem": problem} if problem else {})})
@@ -657,7 +691,7 @@ class Controller:
             if key == "reasoning_effort":
                 value = session.fit_effort(value, session.model_efforts(self.agent.cfg), self.agent.cfg.get("model"))
             try:
-                self.configure(key, value)
+                self.configure(key, value, queued=True)
             except ControlError as exc:
                 return str(exc)
         return None
@@ -674,7 +708,8 @@ class Controller:
                 self.save_messages(self.messages()
                                    + [{"items": at, "commit": commit, "text": asked[:4000], "time": sent}])
         # the snapshot of the files is taken while the model is first called: commands wait for it, the model does not
-        ready = self.snaps.checkpoint_async(asked.splitlines()[0][:80], record)
+        stop = self._snapshot_stop
+        ready = self.snaps.checkpoint_async(asked.splitlines()[0][:80], record, stop=stop)
         self._last_snap = ready
         self.agent.tools_gate = ready
         parts = []
@@ -707,27 +742,33 @@ class Controller:
                 self.agent.save_transcript()
                 self.agent.save_meta()
 
+        def interrupted() -> bool:
+            self._said = ""
+            self._interrupted_event = {"type": "turn_end", "status": "interrupted", "summary": "",
+                                       "kept": bool(kept)}
+            return False
+
+        def finish_snapshot() -> bool:
+            # The model can finish (or fail) before Git. Its cancellation flag no longer controls this wait.
+            while not ready.wait(.05):
+                if stop.is_set():
+                    return False
+            if not stop.is_set():
+                with self.snaps.cancellable(stop):
+                    self.report_changes(snap.get("commit"))
+            return not stop.is_set()
+
         try:
             status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
         except (Cancelled, KeyboardInterrupt):
-            self._said = ""
-            pending = self.agent.take_pending()
-            with self.lock:
-                deferred, self.deferred = self.deferred, []
-            pending += [(text, [p for _, data in images if (p := image_part(data))]) for text, images in deferred]
-            dropped = [text for text, _ in pending]
-            returned_images = [{"name": "image", "data": p["image_url"].split(",", 1)[1], "url": p["image_url"]}
-                               for _, parts in pending for p in parts]
-            # Never block stop on an unfinished initial snapshot, and skip diffing when no tool ran in this turn.
+            stop.set()
+            # Keep undo for short interrupted edits, but never let a slow final diff trap Stop.
             if ready.is_set() and self._turn_tools > 0:
-                self.report_changes(snap.get("commit"))
-            # the person's own messages as typed go back to the input (not_sent also holds shared `!` output)
-            self._interrupted_event = {"type": "turn_end", "status": "interrupted", "summary": "",
-                                       "not_sent": dropped, "give_back": list(self.queued),
-                                       "returned_images": returned_images, "kept": bool(kept)}
-            return False
+                with self.snaps.cancellable(None, deadline=time.monotonic() + 1):
+                    self.report_changes(snap.get("commit"))
+            return interrupted()
         except SessionBusy:
-            ready.wait()
+            stop.set()
             # taken by another process just now: the message was not sent, and goes back to the input
             self.elsewhere = True
             self.emit({"type": "turn_end", "status": "error", "not_sent": [asked], "give_back": [asked],
@@ -735,14 +776,14 @@ class Controller:
                                   "your message was not sent."})
             return False
         except Exception as exc:  # noqa: BLE001
-            ready.wait()
-            self.report_changes(snap.get("commit"))
+            if not finish_snapshot():
+                return interrupted()
             self.emit({"type": "turn_end", "status": "error", "summary": repr(exc)})
             return False
         finally:
             self.agent.tools_gate = None
-        ready.wait()
-        self.report_changes(snap.get("commit"))
+        if not finish_snapshot():
+            return interrupted()
         elapsed_s = round(time.time() - t0, 1)
         self.emit({"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
                    "elapsed_s": elapsed_s})
@@ -790,14 +831,16 @@ class Controller:
                 return
             first = not self.stopping
             self.stopping = True
-        if first:
-            self.emit({"type": "stopping"})
-        self.agent.cancel()
+            self._snapshot_stop.set()
+            if first:
+                self.emit({"type": "stopping"})
+            # A completed snapshot wait can release the worker immediately. Never cancel the next turn.
+            self.agent.cancel()
 
     def _wait_snapshot(self) -> None:
         snap = self._last_snap
-        if snap is not None:
-            snap.wait()
+        if snap is not None and not snap.wait(1):
+            raise ControlError("The previous checkpoint is still closing. Try again in a moment.")
 
     def idle(self) -> None:
         if self.busy:
@@ -857,21 +900,31 @@ class Controller:
     def changes(self, commit: str | None = None, to: str | None = None) -> dict[str, Any]:
         """A diff of the working directory: between two checkpoints of a turn, or (with neither) since the person's
         last message, which is what undo() would put back."""
-        self._wait_snapshot()
+        # Repeated requests from the files pane must not occupy every connection needed for Stop.
+        snap = self._last_snap
+        if snap is not None and not snap.is_set():
+            return {"off": "Saving the checkpoint.", "files": [], "patch": "", "label": ""}
         if self.snaps.disabled:
             return {"off": self.snaps.disabled, "files": [], "patch": "", "label": ""}
+        # An explicit checkpoint preview may race the automatic sidebar refresh. Give it time to finish
+        # when idle, while keeping background refreshes and running turns non-blocking.
+        wait = 3 if commit is not None and not self.busy else 0
         label = ""
         if commit is None:
             entries = self.snaps.entries()
             if not entries:
                 return {"files": [], "patch": "", "label": ""}
             commit, label = entries[-1]["commit"], entries[-1]["label"]
+        if not self.snaps.lock.acquire(timeout=wait):
+            return {"off": "Another snapshot is in progress.", "files": [], "patch": "", "label": label}
         try:
             return {**self.snaps.diff(commit, to), "label": label}
         except SnapshotError as exc:
             raise ControlError("The saved checkpoint for these changes could not be read, so they cannot be shown "
                                "here. The Git panel still shows the folder's uncommitted changes.",
                                detail=str(exc)) from None
+        finally:
+            self.snaps.lock.release()
 
     def undo(self) -> dict[str, Any]:
         """Put the files back as they were before the person's last message; the model is told with the next one."""
@@ -1120,7 +1173,7 @@ class Controller:
         return {"items": rows, "tokens": tokens, "window": self.agent.cfg.get("context_window"),
                 "path": str(self.dir / "transcript.json")}
 
-    def configure(self, key: str, value: Any) -> None:
+    def configure(self, key: str, value: Any, *, queued: bool = False) -> None:
         """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
         works, it is set when the turn is over: a turn does not change model halfway."""
         if key == "reasoning_effort":
@@ -1131,7 +1184,16 @@ class Controller:
                     raise ControlError(providers.PERSISTENT_HELP if value == "persistent" else providers.ULTRA_HELP)
                 raise ControlError(f"{model} takes the effort {ui.efforts_text(offered)}." if offered
                                    else f"The reasoning effort of {model} cannot be set.")
-        if key in ("progress_updates", "next_question"):
+        if key == "session_speed":
+            # A queued choice was checked when selected. The catalog can expire during a long turn.
+            # Do not do network I/O under the worker lock. Responses verifies the token again before sending.
+            if not queued:
+                model = self.pending.get("model") or self.agent.cfg["model"]
+                try:
+                    session.validate_speed(self.agent.cfg, model, value)
+                except providers.plan_modes.Unavailable as exc:
+                    raise ControlError(str(exc)) from None
+        elif key in ("progress_updates", "next_question"):
             if type(value) is not bool:
                 raise ControlError(f"{key} must be true or false.")
         elif key == "compaction":
@@ -1144,6 +1206,9 @@ class Controller:
             raise ControlError(f"{key} cannot be set here.")
         with self.lock:
             if self.busy:
+                if key == "model" and self.pending.get("session_speed") == "fast":
+                    if value not in (providers.fast_models(self.agent.cfg) or []):
+                        self.pending["session_speed"] = "standard"
                 self.pending[key] = value
                 return
         self.suggestions.cancel()
@@ -1167,5 +1232,5 @@ class Controller:
         self.mine()                                  # a switch of API is journaled
         if key in ("model", "reasoning_effort"):
             session.save_session_setting(self.agent.cfg, key, value)
-        else:
+        elif key != "session_speed":
             session.save_setting(key, value)

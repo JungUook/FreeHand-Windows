@@ -127,8 +127,18 @@ over the endpoint. No connection discovery or inference is automatically run mer
 
 ### Responses processing tier
 
-**Settings → Models → Processing tier** sets `service_tier` for an OpenAI Responses connection, independently of
-model and reasoning effort. Web and desktop use the same setting; the conversation's model picker is unchanged.
+For a single conversation, open the model picker in the composer and choose **Fast** or **Standard** under **Speed**.
+Use **Reset** to restore the model or connection tier. A selection made in the browser during a response applies
+after the current turn. The session keeps its choice when reopened. The `/fast` command toggles this setting in
+the browser and terminal. It also accepts `on`, `off`, `status` and `reset`.
+
+With ChatGPT sign-in, **Check Fast** queries the signed-in account's model catalog when it isn't cached. The
+session verifies support again before sending a Fast request. With an OpenAI API key, the shortcut covers
+models on the [Fast pricing table](https://developers.openai.com/api/docs/pricing). Access may vary by project.
+The picker shows the processing tier returned for the last Fast request when available.
+
+In **Settings → Models**, open the connection's advanced settings and select **Processing tier** to set
+`service_tier` for OpenAI Responses. This choice is independent of model and reasoning effort.
 **Unspecified (server default)** removes the setting and omits the request field. It is not the same as explicitly
 choosing **Standard (default)**. A per-model tier overrides the connection's tier; **Inherit connection** (an absent
 or `null` model option) restores inheritance. Switching models restores that model's override or the connection default.
@@ -144,12 +154,15 @@ resuming it:
 }
 ```
 
-Unset or `null` omits `service_tier`; an explicit value is sent unchanged, including over WebSocket transport.
-Freehand does not change model, effort or authentication, silently downgrade the tier, or retry a rejected tier
-without it. The service decides availability and actual processing; requesting a tier does not guarantee it is used.
+Unset or `null` omits `service_tier`. With ChatGPT sign-in, **Fast (priority)** and older saved `fast` settings
+both send `priority` over WebSocket and HTTPS, following the [Codex tier mapping][fast-tier].
+Freehand keeps the saved setting and sends API-key tier values unchanged. It does not retry a rejected tier
+without it or change authentication. The service decides which tier actually processes a request.
 `request_extra` remains Chat Completions only; this setting does not add a tier to Chat or Anthropic requests.
 
-Authentication differences (official documentation checked 2026-12-03; no live inference probe):
+[fast-tier]: https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/protocol/src/config_types.rs#L552-L565
+
+#### Availability by authentication method
 
 - **OpenAI API key:** [Fast mode](https://developers.openai.com/api/docs/guides/fast-mode) documents both
   `priority` and `fast` on supported models, at a per-token premium over Standard. The
@@ -157,13 +170,11 @@ Authentication differences (official documentation checked 2026-12-03; no live i
   `auto`, `default`, `flex`, `scale` and `ultrafast`; access and availability vary. With no tier supplied, OpenAI uses
   project defaults, which may themselves enable Fast mode. Its response can report a different actual tier, for
   example `default` after a service-side downgrade. Freehand's local token-cost estimates are not a tier-aware bill.
-- **ChatGPT sign-in:** uses the same public Responses endpoint but draws on ChatGPT plan usage, not API-key billing.
-  The [plan API requirements](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
-  require `store: false` and `stream: true`, and reject fields such as `max_output_tokens`; Freehand preserves these
-  restrictions. They do not list `service_tier` as unsupported, but do not explicitly confirm `priority` availability
-  or its plan-usage treatment either. **Priority on ChatGPT plans is unconfirmed**, not implied by API-key support.
-  Freehand forwards an explicitly chosen tier with either authentication method and surfaces any service rejection;
-  it never falls back to an API key to obtain a tier. Leave it unspecified if unsure.
+- **ChatGPT sign-in** draws on ChatGPT plan usage through the
+  [public Responses endpoint](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations).
+  A model can list Fast and still return `service_tier: default` for a particular call. When this happens,
+  Freehand shows a Standard processing notice once per turn. The local `model_call` journal records the tier
+  when the service reports one. An omitted tier leaves the actual processing speed unknown.
 - **Compatible Responses services:** support and pricing are defined by that service. Saved tier names not in the
   dropdown are preserved; Freehand does not maintain a model-specific tier allowlist.
 

@@ -489,6 +489,7 @@ class Hub:
                 "cwd": current, "no_project": no_project,
                 "home": str(Path.home()), "sessions": rows,
                 "model": fresh.get("model"), "reasoning_effort": fresh.get("reasoning_effort"),
+                "speed": session.speed_info(fresh),
                 "models_scope": ui.models_scope(fresh), "service": ui.service_text(fresh),
                 "connection": fresh.get("connection_id") or "current",
                 "projects": projects, "projects_total": total, "pinned": pinned,
@@ -960,7 +961,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 cfg = session.new_config(hub.location(query) or hub.cwd, interactive=True)
             try:
-                self.json(ui.models_reply(cfg))
+                self.json(ui.models_reply(cfg, check_fast=not cid and query.get("check_fast") == "1"))
             except Exception as exc:  # noqa: BLE001  (no key, no network, a service without a model list)
                 code, message = connections.discovery_error(exc)
                 raise ApiError(502, message, code="discovery_" + code) from None
@@ -992,9 +993,12 @@ class Handler(BaseHTTPRequestHandler):
                                  for t in tools]})
         elif len(parts) == 3 and parts[:2] == ["api", "sessions"]:
             c = hub.controller(parts[2])
-            self.json({"state": c.state(), "history": history(c.dir),
+            page = c.history_page() if self.headers.get("X-Freehand-History") == "page" else {"history": history(c.dir)}
+            self.json({"state": c.state(), **page,
                        "asset_ticket": hub.issue_ticket(f"/api/sessions/{parts[2]}/"),
                        "asset_ticket_expires_in": TICKET_TTL_S})
+        elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "history":
+            self.json(hub.controller(parts[2]).history_page(query.get("before")))
         elif len(parts) == 5 and parts[:2] == ["api", "sessions"] and parts[3] in ("images", "queued-images"):
             if not PICTURE.fullmatch(parts[4]):
                 raise ApiError(404, "No such image.")
@@ -1071,7 +1075,7 @@ class Handler(BaseHTTPRequestHandler):
             c = hub.controller(parts[2])
             try:
                 cfg = c.agent.cfg.copy()
-                self.json(ui.models_reply(cfg))
+                self.json(ui.models_reply(cfg, check_fast=query.get("check_fast") == "1"))
             except Exception as exc:  # noqa: BLE001  (no key, no network, a service without a model list)
                 code, message = connections.discovery_error(exc)
                 raise ApiError(502, message, code="discovery_" + code) from None
@@ -1264,11 +1268,13 @@ class Handler(BaseHTTPRequestHandler):
                                        "Uncheck ‘Revert file changes’ to undo the conversation only, "
                                        "or stop that conversation first.", code="folder_busy") from None
                 n = int(data.get("n", -1))
-                asked = [e for e in history(c.dir) if e["type"] == "user" and e.get("n") == n]
+                slots = c.history_index.image_slots(n)
                 done = c.rewind(n, str(data.get("what")), force=data.get("force") is True)
                 # the message's images, for the input (or to send again): they stay in the session's folder
-                pictures = asked[0].get("pictures", []) if asked and done["conversation"] else []
-                return {**done, "pictures": pictures, "state": c.state(), "history": history(c.dir)}
+                pictures = ([p.name for p in export.stored_images(c.dir)[slots]]
+                            if slots and done["conversation"] else [])
+                page = c.history_page() if data.get("paged") is True else {"history": history(c.dir)}
+                return {**done, "pictures": pictures, "state": c.state(), **page}
             if action == "flag":
                 name = str(data.get("name"))
                 if name not in ("pinned", "archived"):
@@ -1290,7 +1296,10 @@ class Handler(BaseHTTPRequestHandler):
                 return c.suggest(str(data.get("turn") or ""), cancel=data.get("cancel") is True)
             if action == "config":
                 c.configure(str(data.get("key")), data.get("value"))
-                return {"state": c.state()}
+                state = c.state()
+                if data.get("key") == "session_speed":
+                    c.emit({"type": "speed_changed", "state": state})
+                return {"state": state}
             if action == "title":
                 session.set_title(c.dir, " ".join(str(data.get("title") or "").split())[:200])
                 c.emit({"type": "title", "title": c.state().get("title") or ""})   # the other tabs

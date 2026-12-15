@@ -17,6 +17,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -24,9 +25,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from freehand.runtime import shellenv
 from freehand.runtime.shellenv import git_executable
 
 TIMEOUT_S = 30
+LARGE_LIST = 1024
 # Left out of snapshots: a file larger than this (data, media, archives: rarely what a turn edits, and copying them
 # into every session cost seconds before the first model call and hundreds of megabytes per session), and what
 # can be made again. A file once left out stays out for the session, so undo never mistakes it for a new file.
@@ -117,12 +120,30 @@ class Snapshots:
         self.lock = threading.RLock()                # a diff asked for from another thread while a turn checkpoints
         self._held = 0                               # how deep this process is inside the file lock
         self._flocked = False
+        self._task = threading.local()
         self._ignore_case: bool | None = None
         home = Path.home().resolve()
         root = workdir.resolve()
         if root == home or root.parent == root:
             self.disabled = f"undo is off when working directly in {workdir}"
             self._permanent_disabled = True
+
+    @contextlib.contextmanager
+    def cancellable(self, stop: threading.Event | None, *, deadline: float | None = None):
+        # Only this turn's checkpoint or final diff may be cancelled. The Git pane can use the same object.
+        old = getattr(self._task, "scope", None)
+        self._task.scope = (stop, deadline)
+        try:
+            yield
+        finally:
+            self._task.scope = old
+
+    def _check_stop(self) -> None:
+        scope = getattr(self._task, "scope", None)
+        if scope:
+            stop, deadline = scope
+            if (stop and stop.is_set()) or (deadline is not None and time.monotonic() >= deadline):
+                raise SnapshotError("Snapshot cancelled.")
 
     def _clear_stale_index_lock(self) -> None:
         try:
@@ -134,7 +155,13 @@ class Snapshots:
     def _locked(self) -> Any:
         """One git at a time in the repository: across threads (the lock) and across processes (a file lock, as the
         terminal and the browser may work in the same folder at once)."""
-        with self.lock:
+        deadline = time.monotonic() + TIMEOUT_S
+        while not self.lock.acquire(timeout=.05):
+            self._check_stop()
+            if time.monotonic() >= deadline:
+                raise SnapshotError("Timed out waiting for another snapshot.")
+        try:
+            self._check_stop()
             if self._held:
                 self._held += 1
                 try:
@@ -147,8 +174,16 @@ class Snapshots:
                 flocked = False
                 try:
                     from freehand.runtime import filelock as fcntl
-                    fcntl.flock(f, fcntl.LOCK_EX)
-                    flocked = True
+                    while True:
+                        self._check_stop()
+                        try:
+                            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            flocked = True
+                            break
+                        except BlockingIOError:
+                            if time.monotonic() >= deadline:
+                                raise SnapshotError("Timed out waiting for another snapshot.")
+                            time.sleep(.05)
                 except (ImportError, OSError):   # pragma: no cover  (no flock: the thread lock still holds)
                     pass
                 self._held = 1
@@ -160,32 +195,53 @@ class Snapshots:
                 finally:
                     self._held = 0
                     self._flocked = False
+        finally:
+            self.lock.release()
 
-    def _populate(self, cmd, env):
+    def _populate(self, cmd, env, stdin=subprocess.DEVNULL):
         """The first add can write thousands of CRLF objects. Time out only when writes stall."""
         def progress():
-            return sum(1 for folder in (self.git_dir / "objects").glob("??") for _ in folder.iterdir())
+            count = 0
+            for folder in (self.git_dir / "objects").glob("??"):
+                self._check_stop()
+                count += sum(1 for _ in folder.iterdir())
+            return count
 
-        previous = progress()
-        with subprocess.Popen(cmd, cwd=self.workdir, env=env, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
-                              errors="replace") as child:
+        return self._run(cmd, env, progress=progress, stdin=stdin)
+
+    def _run(self, cmd, env, *, cwd=None, progress=None, binary=False, stdin=subprocess.DEVNULL):
+        # On Windows the git.exe launcher can die while its child still owns both pipes. subprocess.run's
+        # timeout would then wait indefinitely in communicate(). Own the tree before the first instruction.
+        self._check_stop()
+        previous = progress() if progress else 0
+        text = {} if binary else {"encoding": "utf-8", "errors": "replace"}
+        with shellenv.launch(cmd, cwd=cwd or self.workdir, env=env, stdin=stdin,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, **text) as child:
+            deadline = time.monotonic() + TIMEOUT_S
             try:
                 while True:
+                    self._check_stop()
+                    timeout = max(0, deadline - time.monotonic())
+                    poll = bool(getattr(self._task, "scope", None)) and timeout > .1
                     try:
-                        out, err = child.communicate(timeout=TIMEOUT_S)
+                        out, err = child.communicate(timeout=.1 if poll else timeout)
                         return subprocess.CompletedProcess(cmd, child.returncode, out, err)
                     except subprocess.TimeoutExpired:
-                        current = progress()
+                        if poll:
+                            continue
+                        current = progress() if progress else 0
                         if current <= previous:
-                            raise
+                            raise subprocess.TimeoutExpired(cmd, TIMEOUT_S) from None
                         previous = current
+                        deadline = time.monotonic() + TIMEOUT_S
             except BaseException:
-                child.kill()
-                child.communicate()
+                with contextlib.suppress(ProcessLookupError):
+                    shellenv.kill_group(child)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    child.communicate(timeout=2)
                 raise
 
-    def _git(self, *args: str, check: bool = True, initial: bool = False) -> str:
+    def _git(self, *args: str, check: bool = True, initial: bool = False, stdin: Any = subprocess.DEVNULL) -> str:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         # The repository sits on FREEHAND_HOME's file system. Where the work tree's ignores case and that one does
         # not (a Windows drive in WSL), git must compare names as the work tree does: otherwise a case-only rename
@@ -201,10 +257,13 @@ class Snapshots:
             try:
                 cmd = [*GIT, *case, f"--git-dir={self.git_dir}", f"--work-tree={self.workdir}", *IDENTITY, *args]
                 if initial:
-                    out = self._populate(cmd, env)
+                    out = self._populate(cmd, env, stdin)
                 else:
-                    out = subprocess.run(cmd, cwd=self.workdir, stdin=subprocess.DEVNULL, capture_output=True,
-                                         encoding="utf-8", errors="replace", timeout=TIMEOUT_S, env=env)
+                    out = self._run(cmd, env, stdin=stdin)
+            except SnapshotError:
+                if self._flocked:
+                    self._clear_stale_index_lock()
+                raise
             except OSError as exc:
                 if getattr(exc, "winerror", None) == 206:
                     raise SnapshotError("Git command or path exceeds the Windows length limit.") from exc
@@ -235,7 +294,8 @@ class Snapshots:
 
     def _commit(self, message: str) -> str:
         with self._locked():
-            if not (self.git_dir / "HEAD").exists():
+            # A cancelled init can leave HEAD on disk before our private exclusions have been installed.
+            if not (self.git_dir / "HEAD").exists() or not (self.git_dir / "workdir").exists():
                 self._git("init", "-q")
                 (self.git_dir / "info").mkdir(exist_ok=True)
                 with open(self.git_dir / "info" / "exclude", "a", encoding="utf-8") as f:
@@ -253,10 +313,21 @@ class Snapshots:
                     attrs.write_bytes(b"* -text -eol -filter -ident -working-tree-encoding\n")
             # A nested repository with no commit yet cannot be a gitlink, and `add -A` fails on it (which turned undo
             # off). It is skipped only until it has a commit, so the restore check still sees it then.
-            unborn = [p for p in self._leave_out_large() if not self._has_commit(p)]
+            nested, additions = self._leave_out_large()
+            unborn = [p for p in nested if not self._has_commit(p)]
             specs = [".", *(f":(exclude,literal){p.rstrip('/')}" for p in unborn)]
             initial = os.name == "nt" and not (self.git_dir / "index").exists()
-            if os.name == "nt" and unborn:
+            if additions is not None:
+                # Don't ask add -A to repeat a quadratic ignore scan. Keep normal tracked updates and deletions.
+                if not initial:
+                    self._git("add", "-u")  # an empty index has no tracked path matching "."
+                additions.extend(p.rstrip("/") for p in nested if p not in unborn)
+                if additions:
+                    with tempfile.TemporaryFile() as names:
+                        names.write(("\0".join(additions) + "\0").encode("utf-8"))
+                        names.seek(0)
+                        self._git("update-index", "--add", "-z", "--stdin", initial=initial, stdin=names)
+            elif os.name == "nt" and unborn:
                 with tempfile.TemporaryDirectory() as temp:
                     path = Path(temp) / "paths"
                     path.write_bytes("\0".join(specs).encode("utf-8"))
@@ -272,8 +343,7 @@ class Snapshots:
         """In a git repository: read the project's objects instead of storing a copy (never written to)."""
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         try:
-            out = subprocess.run([*GIT, "rev-parse", "--git-common-dir"], cwd=self.workdir, stdin=subprocess.DEVNULL,
-                                 capture_output=True, encoding="utf-8", errors="replace", timeout=TIMEOUT_S, env=env)
+            out = self._run([*GIT, "rev-parse", "--git-common-dir"], env)
         except (OSError, subprocess.SubprocessError):
             return
         common = out.stdout.strip() if out.returncode == 0 else ""
@@ -285,32 +355,75 @@ class Snapshots:
     def _has_commit(self, path: str) -> bool:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         try:
-            return subprocess.run([*GIT, "rev-parse", "--verify", "-q", "HEAD"], cwd=self.workdir / path,
-                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT_S,
-                                  env=env).returncode == 0
+            return self._run([*GIT, "rev-parse", "--verify", "-q", "HEAD"], env,
+                             cwd=self.workdir / path).returncode == 0
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def _leave_out_large(self) -> list[str]:
-        """Files not in the snapshots yet that are larger than MAX_FILE_BYTES: excluded for good (see above).
-        Returns the nested git repositories not in the snapshots yet (listed as "name/")."""
-        big, nested = [], []
-        for path in self._git("ls-files", "--others", "--exclude-standard", "-z").split("\0"):
+    def _inventory(self) -> tuple[str, set[str]]:
+        """Keep old private excludes intact. Matching tens of thousands of literal paths in Git takes
+        one pass over the entire list per file, including those we already decided to omit."""
+        args = ("ls-files", "--others", "-z")
+        exclude = self.git_dir / "info" / "exclude"
+        if os.name != "nt" or not exclude.exists() or exclude.stat().st_size < LARGE_LIST:
+            return self._git(*args, "--exclude-standard"), set()
+        rules = exclude.read_text(encoding="utf-8", errors="surrogateescape").split("\n")
+        literals, keep = set(), []
+        for i, rule in enumerate(rules):
+            if i % 256 == 0:
+                self._check_stop()
+            if rule.startswith("/") and not rule.endswith("/"):
+                name = re.sub(r"\\(.)", r"\1", rule[1:])
+                if name and _literal(name) == rule[1:]:
+                    literals.add(name.casefold() if self._ignore_case else name)
+                    continue
+            keep.append(rule)
+        if len(literals) < LARGE_LIST:
+            return self._git(*args, "--exclude-standard"), set()
+        # Recreate --exclude-standard with only the private literal file rules taken out.
+        global_file = self._git("config", "--path", "--get", "core.excludesFile", check=False).strip()
+        default = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "git" / "ignore"
+        ignore = Path(global_file) if global_file else default
+        extra = [f"--exclude-from={ignore}"] if (self.workdir / ignore).is_file() else []
+        with tempfile.TemporaryDirectory() as tmp:
+            patterns = Path(tmp) / "exclude"
+            patterns.write_text("\n".join(keep) + "\n", encoding="utf-8", errors="surrogateescape")
+            files = self._git(*args, "--exclude-per-directory=.gitignore", *extra, f"--exclude-from={patterns}")
+        return files, literals
+
+    def _leave_out_large(self) -> tuple[list[str], list[str] | None]:
+        """Return nested repositories and, for large exclusion lists, the exact new files to stage."""
+        big, nested, additions = [], [], []
+        files, excluded = self._inventory()
+        for path in files.split("\0"):
+            self._check_stop()
+            if not path:
+                continue
+            if excluded:
+                key = path.rstrip("/")
+                if self._ignore_case:
+                    key = key.casefold()
+                if key in excluded or any(key[:i] in excluded for i, ch in enumerate(key) if ch == "/"):
+                    continue
             if path.endswith("/"):
                 nested.append(path)
                 continue
             try:
-                if path and (self.workdir / path).stat().st_size > MAX_FILE_BYTES:
+                if (self.workdir / path).stat().st_size > MAX_FILE_BYTES:
                     big.append(path)
+                elif os.name == "nt":
+                    additions.append(path)
             except OSError:
                 continue
         if big:
             with open(self.git_dir / "info" / "exclude", "a", encoding="utf-8") as f:
                 f.write("".join("/" + _literal(p) + "\n" for p in big))
         self.left_out = getattr(self, "left_out", 0) + len(big)
-        return nested
+        direct = os.name == "nt" and (bool(excluded) or len(big) >= LARGE_LIST)
+        return nested, additions if direct else None
 
-    def checkpoint_async(self, label: str, then: Any, lock: Any = None) -> threading.Event:
+    def checkpoint_async(self, label: str, then: Any, lock: Any = None,
+                         stop: threading.Event | None = None) -> threading.Event:
         """checkpoint() in a thread of its own, so a turn's first model call does not wait for it; *then* gets the
         commit. The event is set once both are done: the agent runs no command before (Agent.tools_gate)."""
         done = threading.Event()
@@ -318,11 +431,9 @@ class Snapshots:
         def run() -> None:
             commit = None
             try:
-                if lock is not None:
-                    with lock:
+                with self.cancellable(stop):
+                    with lock if lock is not None else contextlib.nullcontext():
                         commit = self.checkpoint(label)
-                else:
-                    commit = self.checkpoint(label)
             finally:
                 try:
                     then(commit)
@@ -436,8 +547,7 @@ class Snapshots:
 
     def _blob(self, oid: str) -> bytes:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        out = subprocess.run([*GIT, f"--git-dir={self.git_dir}", "cat-file", "blob", oid], stdin=subprocess.DEVNULL,
-                             capture_output=True, timeout=TIMEOUT_S, env=env)
+        out = self._run([*GIT, f"--git-dir={self.git_dir}", "cat-file", "blob", oid], env, binary=True)
         if out.returncode != 0:
             raise SnapshotError(out.stderr.decode("utf-8", "replace").strip()[:500])
         return out.stdout
@@ -459,8 +569,7 @@ class Snapshots:
                 (Path(tmp) / name).write_bytes(data)
                 names.append(str(Path(tmp) / name))
             try:
-                out = subprocess.run([*GIT, "merge-file", "-p", *names], stdin=subprocess.DEVNULL,
-                                     capture_output=True, timeout=TIMEOUT_S)
+                out = self._run([*GIT, "merge-file", "-p", *names], None, binary=True)
             except (OSError, subprocess.SubprocessError):
                 return None
         return out.stdout if out.returncode == 0 else None

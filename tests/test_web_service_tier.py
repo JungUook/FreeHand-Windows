@@ -1,11 +1,14 @@
-"""The processing-tier control belongs to Settings, not the conversation's model picker."""
+"""Connection tiers in Settings and a separate, capability-checked speed choice per conversation."""
 from __future__ import annotations
 
 import json
 
 import pytest
 
-from freehand import modelmetadata, session, ui
+from freehand import modelmetadata, server, session, ui
+from freehand.runtime import auth, plan_modes, providers
+from fakes import say
+from test_plan_modes import entry, response
 from test_web_model_settings import choose, click, edit, fill, loaded, open_models, save
 from test_web_workbench import start
 import test_web_e2e as e2e
@@ -23,6 +26,77 @@ def offline_models(monkeypatch):
 
 def selected(page):
     return page.eval(f"document.querySelector({json.dumps(TIER)}).value")
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_session_fast_picker_and_slash_command(client, chrome_page, monkeypatch, existing):
+    page = chrome_page
+    session.save_setting("auth", "chatgpt")
+    session.save_setting("model", "gpt-6.3-astra")
+    session.save_setting("reasoning_effort", "persistent")
+    before = session.read_settings()
+    monkeypatch.setattr(auth.Store, "active", lambda self: {"access_token": "offline"})
+    monkeypatch.setattr(auth.Store, "has_login", lambda self: True)
+    monkeypatch.setattr(auth.Store, "access_token", lambda self, force_refresh=False: "offline")
+    monkeypatch.setattr(plan_modes, "_catalog", None)
+    row = dict(entry(), service_tiers=[{"id": "priority"}])
+    monkeypatch.setattr(auth, "get_json", lambda *a, **kw: {"models": [row, {"slug": "custom"}]})
+    if existing:
+        plan_modes.remember("offline", [row])
+        start(page, client, wb.create(client))
+    else:
+        page.navigate(server.address(client.httpd, client.hub))
+        page.wait_for("view.overview?.ready && !view.session")
+    page.set_viewport(390, 844)
+    page.eval("$('model').click()")
+    page.wait_for("!view.modelsLoading && Boolean(document.querySelector('.speeds button'))")
+    if not existing:
+        page.eval("document.querySelector('[data-speed=check]').click()")
+        page.wait_for("Boolean(document.querySelector('[data-speed=on]'))")
+    assert page.eval("document.querySelector('.speeds').getBoundingClientRect().bottom <= innerHeight")
+    page.eval("document.querySelector('[data-speed=on]').click()")
+    page.wait_for("Boolean($('model').querySelector('.speed-tag'))")
+    if not existing:
+        assert page.eval("!view.session && view.next.session_speed === 'fast'")
+        assert page.eval("ensureSession()")
+    sid = page.eval("view.session")
+    c = client.hub.controller(sid)
+    assert c.agent.cfg["session_speed"] == "fast" and c.agent.cfg["reasoning_effort"] == "persistent"
+    assert session.read_settings() == before
+    page.eval("$('model').click()")
+    page.wait_for("Boolean(document.querySelector('[data-speed=reset]'))")
+    assert page.eval("document.querySelector('[data-speed=on]').getAttribute('aria-pressed')") == "true"
+    assert page.eval("document.querySelector('.efforts .persistent').getAttribute('aria-pressed')") == "true"
+    assert page.eval("document.querySelector('.speed-options').scrollWidth <= "
+                     "document.querySelector('.speed-options').clientWidth")
+    page.eval("closeMenus()")
+    if existing:
+        sent = []
+
+        def answer(agent, url, headers, body, reader):
+            sent.append(body.get("service_tier"))
+            return dict(response(say("done")), service_tier="default")
+
+        monkeypatch.setattr(session, "auto_titles", lambda: False)
+        monkeypatch.setattr(providers.Responses, "steerable", lambda self, run: False)
+        monkeypatch.setattr(providers, "_post", answer)
+        page.eval("input.value = 'hello'; send()")
+        page.wait_for("view.state?.model_calls === 1 && !view.state.busy")
+        assert sent == ["priority"]
+        page.eval("$('model').click()")
+        page.wait_for("document.querySelector('.speeds')?.textContent.includes('Last Fast request · Standard')")
+        page.eval("closeMenus()")
+    page.eval("input.value = '/fast'; send()")
+    page.wait_for("view.state.speed.mode === 'standard' && !$('model').querySelector('.speed-tag')")
+    page.eval("input.value = '/fast on'; send()")
+    page.wait_for("view.state.speed.mode === 'fast'")
+    page.eval("input.value = '/fast reset'; send()")
+    page.wait_for("view.state.speed.mode === 'inherit'")
+    assert c.agent.meta["model_calls"] == int(existing) and session.read_settings() == before
+    page.eval("chooseModel('custom')")
+    page.eval("$('model').click()")
+    page.wait_for("document.querySelector('[data-speed=on]')?.disabled")
+    assert not page.exceptions
 
 
 def test_tier_setting_round_trip_clear_and_existing_session_unchanged(client, chrome_page):
@@ -111,10 +185,32 @@ def test_chatgpt_hint_and_mobile_layout(client, chrome_page):
     loaded(chrome_page)
     assert session.read_settings()["auth"] == "chatgpt" and selected(chrome_page) == "priority"
     hint = chrome_page.eval(f"document.querySelector({json.dumps(TIER)}).closest('.card').textContent")
-    assert "ChatGPT plan support is not confirmed" in hint and "new conversations only" in hint
+    assert "ChatGPT sends Fast as priority" in hint and "new conversations only" in hint
+    assert chrome_page.eval(f"document.querySelector({json.dumps(TIER)}).querySelector('[value=fast]').hidden")
     chrome_page.set_viewport(390, 844)
     assert chrome_page.eval("document.querySelector('.settings-page').scrollWidth "
                             "<= document.querySelector('.settings-page').clientWidth")
+    assert not chrome_page.exceptions
+
+
+def test_saved_fast_and_actual_tier_notice(client, chrome_page):
+    session.save_setting("service_tier", "fast")
+    sid = wb.create(client)
+    start(chrome_page, client, sid)
+    # This synthetic event, like a submitted turn, needs the session stream to be listening first.
+    chrome_page.wait_for("view.stream?.readyState === EventSource.OPEN && sessionReady === null")
+    message = "ChatGPT reported Standard processing for this response."
+    client.hub.controller(sid).observe("tier_notice", {"message": message})
+    chrome_page.wait_for("!$('notice').hidden && $('notice').textContent.includes('Standard processing')")
+    open_models(chrome_page)
+    choose(chrome_page, "Authentication", "chatgpt")
+    assert selected(chrome_page) == "fast"
+    selector = f"document.querySelector({json.dumps(TIER)})"
+    assert "sent as priority" in chrome_page.eval(selector + ".selectedOptions[0].textContent")
+    assert chrome_page.eval(selector + ".querySelector('[value=priority]').hidden")
+    choose(chrome_page, "Processing tier", "default")
+    assert not chrome_page.eval(selector + ".querySelector('[value=priority]').hidden")
+    assert chrome_page.eval(selector + ".querySelector('[value=fast]').hidden")
     assert not chrome_page.exceptions
 
 
@@ -126,7 +222,7 @@ def test_tier_control_is_translated_and_can_save_in_chinese(client, chrome_page)
     chrome_page.eval("void openSettings('account', 'advanced')")
     chrome_page.wait_for("Boolean(document.querySelector('[data-section=models] select[aria-label=处理档位]'))")
     hint = chrome_page.eval("document.querySelector('[aria-label=处理档位]').closest('.card').textContent")
-    assert "未指定（跟随服务端）" in hint and "ChatGPT 订阅支持情况尚未确认" in hint
+    assert "未指定（跟随服务端）" in hint and "以 priority 发送快速模式" in hint
     chrome_page.eval("(() => {const node = document.querySelector('[aria-label=处理档位]'); "
                      "node.value='priority'; node.dispatchEvent(new Event('change', {bubbles:true}));})()")
     click(chrome_page, "保存")

@@ -38,10 +38,17 @@ def remember(token: str, models: list[Any]) -> dict[str, Any]:
             continue
         levels = m.get("supported_reasoning_levels")
         if not isinstance(levels, list):
-            continue
+            levels = []
         offered = [v.get("effort") for v in levels if isinstance(v, dict)]
         fixed = [v for v in offered if v in FIXED]
         profile: dict[str, Any] = {}
+        tiers = m.get("service_tiers")
+        legacy = m.get("additional_speed_tiers")
+        if isinstance(tiers, list):
+            if any(isinstance(t, dict) and t.get("id") == "priority" for t in tiers):
+                profile["fast"] = True
+        elif "service_tiers" not in m and isinstance(legacy, list) and "fast" in legacy:
+            profile["fast"] = True
         if "ultra" in offered:
             selected = m.get("multi_agent_reasoning_effort")
             profile["ultra"] = selected if selected in fixed else (
@@ -73,11 +80,12 @@ def choices() -> dict[str, list[str]]:
     if _catalog:
         catalog = cached((auth.Store().active() or {}).get("access_token"))
         if catalog is not None:
-            return {model: list(entry) for model, entry in catalog.items() if entry}
+            return {model: [mode for mode in MODES if mode in entry]
+                    for model, entry in catalog.items() if any(mode in entry for mode in MODES)}
     return {model: ["ultra", "persistent"] if model == ASTRA else ["ultra"] for model in ULTRA_MODELS}
 
 
-def resolve(token: str | None, model: str, mode: str) -> Any:
+def load_catalog(token: str | None) -> dict[str, Any]:
     if not token:
         raise Unavailable("Sign in with ChatGPT to use this mode.")
     catalog = cached(token)
@@ -86,8 +94,15 @@ def resolve(token: str | None, model: str, mode: str) -> Any:
         if not isinstance(data, dict) or not isinstance(data.get("models"), list):
             raise Unavailable("Cannot verify ChatGPT modes. Refresh the model list and try again.")
         catalog = remember(token, data["models"])
+    return catalog
+
+
+def resolve(token: str | None, model: str, mode: str) -> Any:
+    catalog = load_catalog(token)
     profile = catalog.get(model, {})
     if mode not in profile:
+        if mode == "fast":
+            raise Unavailable(f"Fast is unavailable for {model} on this account. Select Standard or change models.")
         raise Unavailable(f"The current ChatGPT model list does not enable {mode} for {model}. "
                           "Refresh the model list or choose another effort.")
     return profile[mode]
@@ -122,6 +137,7 @@ class Turn:
         self.started: float | None = None
         self.deadline: float | None = None
         self.effort: str | None = None
+        self.fast_notice = False
 
     def context(self, budget: dict[str, Any], note: Any) -> list[dict[str, Any]]:
         now = time.time()

@@ -28,10 +28,40 @@ def test_responses_tier_is_explicit_and_independent(plan, tier):
     assert "service_tier" not in original
     agent.cfg["service_tier"] = tier
     body = providers.Responses().body(agent, plan)
-    assert body == (original if tier is None else {**original, "service_tier": tier})
+    wire = "priority" if plan and tier == "fast" else tier
+    assert body == (original if tier is None else {**original, "service_tier": wire})
+    assert agent.cfg["service_tier"] == tier
     assert body["model"] == "custom-model" and body["reasoning"] == {"effort": "high"}
     assert body["store"] is False and body["stream"] is plan
     assert ("max_output_tokens" in body) is not plan
+
+
+def test_speed_is_conversation_only_and_applies_after_the_current_turn(client):
+    session.save_setting("auth", "api_key")
+    session.save_setting("model", "gpt-6.3-astra")
+    session.save_setting("service_tier", "flex")
+    sid = wb.create(client)
+    c = client.hub.controller(sid)
+    at = f"/api/sessions/{sid}/config"
+    before = session.read_settings()
+    c.busy = True
+    code, reply = client.request(at, {"key": "session_speed", "value": "fast"})
+    assert code == 200 and reply["state"]["pending"]["session_speed"] == "fast"
+    assert c.agent.cfg.get("session_speed") is None
+    c.busy = False
+    assert c.apply_pending() is None
+    assert providers.request_tier(c.agent.cfg, False) == "priority"
+    assert json.loads((c.dir / "config.json").read_text())["session_speed"] == "fast"
+    assert session.read_settings() == before
+    assert client.hub.controller(wb.create(client)).agent.cfg.get("session_speed") is None
+    for value in ("priority", "ultrafast", 1, None, {}):
+        assert client.request(at, {"key": "session_speed", "value": value})[0] == 409
+    assert client.request(at, {"key": "session_speed", "value": "standard"})[0] == 200
+    assert providers.request_tier(c.agent.cfg, False) == "default"
+    assert client.request(at, {"key": "session_speed", "value": "inherit"})[0] == 200
+    assert providers.request_tier(c.agent.cfg, False) == "flex" and session.read_settings() == before
+    c.configure("model", "unsupported")
+    assert client.request(at, {"key": "session_speed", "value": "fast"})[0] == 409
 
 
 def test_other_providers_do_not_take_the_responses_tier():
@@ -44,7 +74,7 @@ def test_other_providers_do_not_take_the_responses_tier():
 
 @pytest.mark.parametrize("auth", ["api_key", "chatgpt"])
 @pytest.mark.parametrize("transport", ["http", "websocket", "fallback"])
-@pytest.mark.parametrize("tier", [None, "priority"])
+@pytest.mark.parametrize("tier", [None, "priority", "fast"])
 def test_tier_reaches_the_wire_with_either_credential(tmp_path, monkeypatch, auth, transport, tier):
     if transport == "http":
         srv = FakeResponses([[say("ok")]])
@@ -68,7 +98,7 @@ def test_tier_reaches_the_wire_with_either_credential(tmp_path, monkeypatch, aut
     body = requests[0]
     assert ("service_tier" in body) is (tier is not None)
     if tier is not None:
-        assert body["service_tier"] == tier
+        assert body["service_tier"] == ("priority" if auth == "chatgpt" and tier == "fast" else tier)
     assert body["reasoning"] == {"effort": "high"} and body["model"] == "fake"
     assert ("max_output_tokens" in body) is (auth == "api_key")
     assert body["store"] is False and agent.meta["auth"] == auth
