@@ -99,6 +99,61 @@ def test_session_fast_picker_and_slash_command(client, chrome_page, monkeypatch,
     assert not page.exceptions
 
 
+def test_late_fast_acknowledgement_does_not_undo_a_newer_reset(client, chrome_page):
+    page = chrome_page
+    session.save_setting("auth", "api_key")
+    session.save_setting("model", "gpt-6.3-astra")
+    sid = wb.create(client)
+    start(page, client, sid)
+    page.wait_for("view.stream?.readyState === EventSource.OPEN && sessionReady === null")
+    # Deliver Fast over the session stream, but hold its HTTP reply until after a reset in another tab.
+    page.eval("""
+        window.originalFetch = fetch;
+        window.fetch = async (url, options) => {
+          const response = await originalFetch(url, options);
+          if (String(url).endsWith("/config")) await new Promise(resolve => { window.releaseFast = resolve; });
+          return response;
+        };
+        void (window.fastReply = changeSpeed("on"));
+    """)
+    page.wait_for("window.releaseFast && view.state.speed.mode === 'fast'")
+    assert client.request(f"/api/sessions/{sid}/config", {"key": "session_speed", "value": "inherit"})[0] == 200
+    page.wait_for("view.state.speed.mode === 'inherit'")
+    page.eval("window.fetch = originalFetch; releaseFast(); fastReply")
+    assert page.eval("view.state.speed.mode === 'inherit' && !$('model').querySelector('.speed-tag')")
+    assert client.hub.controller(sid).agent.cfg["session_speed"] == "inherit"
+    assert not page.exceptions
+
+
+def test_fast_writes_reach_the_session_in_selection_order(client, chrome_page):
+    page = chrome_page
+    session.save_setting("auth", "api_key")
+    session.save_setting("model", "gpt-6.3-astra")
+    sid = wb.create(client)
+    start(page, client, sid)
+    page.wait_for("view.stream?.readyState === EventSource.OPEN && sessionReady === null")
+    page.eval("""
+        window.originalFetch = fetch;
+        window.writes = [];
+        window.fetch = async (url, options) => {
+          if (String(url).endsWith("/config")) {
+            const value = JSON.parse(options.body).value;
+            if (value === "fast") await new Promise(resolve => { window.sendFast = resolve; });
+            writes.push(value);
+          }
+          return originalFetch(url, options);
+        };
+        void (window.firstChoice = changeSpeed("on"));
+    """)
+    page.wait_for("Boolean(window.sendFast)")
+    page.eval("void (window.lastChoice = changeSpeed('reset'))")
+    page.eval("sendFast(); Promise.all([firstChoice, lastChoice])")
+    assert page.eval("writes") == ["fast", "inherit"]
+    page.wait_for("view.state.speed.mode === 'inherit'")
+    assert client.hub.controller(sid).agent.cfg["session_speed"] == "inherit"
+    assert not page.exceptions
+
+
 def test_tier_setting_round_trip_clear_and_existing_session_unchanged(client, chrome_page):
     session.save_setting("model", "custom")
     session.save_setting("reasoning_effort", "high")

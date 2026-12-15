@@ -4555,9 +4555,23 @@ function speedNow() {
   return { mode, fast, supported, detail, tier };
 }
 
-const changeSpeed = guard(async (arg) => {
+// The session stream can show the new speed before the /config request finishes. Keep writes in selection
+// order without making a new conversation wait for the previous one's connection.
+let pendingSpeed = null;
+function changeSpeed(arg) {
   const context = modelsContext(), model = modelNow(), load = sessionLoad;
   const current = () => sessionLoad === load && modelsContext() === context && modelNow() === model;
+  const previous = pendingSpeed?.current() ? pendingSpeed.done : null;
+  const done = applySpeed(arg, current, previous).finally(() => {
+    if (pendingSpeed?.done === done) pendingSpeed = null;
+  });
+  pendingSpeed = { current, done };
+  return done;
+}
+
+const applySpeed = guard(async (arg, current, previous) => {
+  if (previous) await previous;
+  if (!current()) return;
   const info = speedNow();
   if (!info) { notice("Session speed requires an OpenAI Responses connection."); return; }
   const speed = ({ on: "fast", off: "standard", reset: "inherit", "": info.fast ? "standard" : "fast" })[arg];
@@ -4573,9 +4587,12 @@ const changeSpeed = guard(async (arg) => {
   if (typeof speed !== "string") { notice("Use /fast, /fast on, /fast off, /fast status or /fast reset."); return; }
   if (speed === "fast" && !speedNow()?.supported) { notice(speedNow()?.detail); return; }
   if (view.session) {
+    const sentState = view.state;
     const result = await api(at("config"), { key: "session_speed", value: speed });
     if (!current()) return;
-    setState(result.state);
+    // Never roll back a newer stream update (including a reset from another tab) with an older HTTP reply.
+    if (view.state === sentState) setState(result.state);
+    else if (speedNow()?.mode !== speed) return;
   } else chooseNext("session_speed", speed);
   const label = { fast: "Fast requested", standard: "Standard speed", inherit: "Saved tier restored" }[speed];
   toast(label + (view.state?.busy ? " from the next turn" : " for this session"));
