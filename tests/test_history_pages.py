@@ -83,6 +83,35 @@ def test_rewind_invalidates_cursor_and_keeps_image_positions(client, monkeypatch
     assert result[-2]["queued"] and "n" not in result[-2]
 
 
+def test_same_timestamp_keeps_attachments_with_their_messages(client, monkeypatch):
+    monkeypatch.setattr(history_pages, "PAGE_SIZE", 3)
+    sid = wb.create(client)
+    c = client.hub.controller(sid)
+    journal = c.agent.journal
+    images = c.dir / "images"
+    images.mkdir(exist_ok=True)
+    for i in range(1, 6):
+        (images / f"{i:04}.png").touch()
+    # The journal rounds to milliseconds. A timestamp need not be unique even within one page.
+    journal("user", text="first", images=1, ts=42)
+    journal("user", text="plain", ts=42)
+    journal("user", text="gone", images=1, ts=42)
+    journal("rewind", users=2)
+    journal("user", text="replacement", images=2, ts=42)
+    journal("user", text="queued", queued=True, images=1, ts=42)
+    journal("user", text="last", ts=42)
+    c.mine()
+    chunks = list(pages(client, sid))
+    assert len(chunks) > 1
+    paged = [event for chunk in reversed(chunks) for event in chunk["history"]]
+    for history in (paged, control.history(c.dir)):
+        assert [e["pictures"] for e in history if e["type"] == "user"] == [
+            ["0001.png"], [], ["0003.png", "0004.png"], ["0005.png"], []]
+    monkeypatch.setattr(export, "_img", lambda path: path.name)
+    html = export.export_html(c.dir)
+    assert "0002.png" not in html and "0003.png0004.png" in html and "0005.png" in html
+
+
 @pytest.mark.parametrize("size", [7, 12, 48])
 def test_long_single_turn_has_bounded_pages_with_whole_tools(client, monkeypatch, size):
     monkeypatch.setattr(history_pages, "PAGE_SIZE", size)

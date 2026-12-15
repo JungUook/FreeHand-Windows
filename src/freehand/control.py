@@ -91,23 +91,13 @@ def history(d: Path, page: Page | None = None) -> list[dict[str, Any]]:
     journal says: how long a turn took is read from it."""
     out: list[dict[str, Any]] = []
     asked = page.first if page else 0
-    # the images sent with each message, stored in order: matched to the messages by when they were sent (a rewound
-    # message keeps its images in the folder, so counting the messages shown would go wrong after a rewind)
     stored = export.stored_images(d) if not page or page.images else []
-    offset = 0
-    pictures: dict[Any, list[str]] = {}
-    for ev in page.events if page else export.journal(d):
-        if ev.get("kind") == "user" and int(ev.get("images") or 0):
-            if page:
-                offset = page.images[ev.get("ts")]
-            end = offset + int(ev["images"])
-            pictures[ev.get("ts")] = [p.name for p in stored[offset:end]]
-            offset = end
-    for e in export.timeline(d, page.events if page else None):
+    for e in export.timeline(d, page):
         k = e["kind"]
         if k == "user":
-            entry = {"type": "user", "text": e["text"], "queued": bool(e.get("queued")), "images": e.get("images", 0),
-                     "at": e.get("ts"), "pictures": pictures.get(e.get("ts"), [])}
+            start = e["image_start"]
+            entry = {"type": "user", "text": e["text"], "queued": bool(e.get("queued")), "images": e["images"],
+                     "at": e.get("ts"), "pictures": [p.name for p in stored[start:start + e["images"]]]}
             if not e.get("queued"):
                 entry["n"] = asked               # which of the person's messages this is: what a rewind names
                 asked += 1

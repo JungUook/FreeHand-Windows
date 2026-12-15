@@ -5108,6 +5108,20 @@ function closeDrawer() {
 const since = (label) => (label ? `since “${label.length > 60 ? label.slice(0, 59) + "…" : label}”`
   : "since your last message");
 let changesRequest = 0;
+let pendingChanges = null;
+function pendingDiff() {
+  return pendingChanges?.load === sessionLoad && pendingChanges.id === view.session ? pendingChanges.read : null;
+}
+// The overview and drawer read the same live diff. A second concurrent read would see a busy snapshot lock.
+function currentChanges() {
+  const pending = pendingDiff();
+  if (pending) return pending;
+  const read = api(at("changes")).finally(() => {
+    if (pendingChanges?.read === read) pendingChanges = null;
+  });
+  pendingChanges = { load: sessionLoad, id: view.session, read };
+  return read;
+}
 function setChanges(data) {
   changesRequest += 1;
   view.changes = data;
@@ -5116,17 +5130,25 @@ function setChanges(data) {
 const refreshChanged = guard(async () => {
   if (!view.session) { setChanges(null); return; }
   const load = sessionLoad, request = ++changesRequest;
-  const data = await api(at("changes")).catch(() => ({ files: [] }));
+  // A refresh may follow a file edit. Wait out an older read, then let only the latest refresh start a new one.
+  const pending = pendingDiff();
+  if (pending) await pending.catch(() => {});
   if (load !== sessionLoad || request !== changesRequest) return;
+  const drawer = drawerRequest;
+  const data = await currentChanges().catch(() => null);
+  if (load !== sessionLoad || request !== changesRequest) return;
+  if (!data) { setChanges({ files: [] }); return; }
   setChanges({ files: data.files, label: data.label });
-  if (view.drawer === "changes" && !view.drawerCommit) showChanges(null, null, true);
+  if (drawer === drawerRequest && view.drawer === "changes" && !view.drawerCommit) {
+    showChanges(null, null, true, data);
+  }
 });
 let changedTimer = 0;
 const refreshChangedSoon = () => { clearTimeout(changedTimer); changedTimer = setTimeout(refreshChanged, 700); };
 
 const diffPreferences = { split: recall("freehand.diffSplit", false), wrap: recall("freehand.diffWrap", false) };
 let diffKey = "", diffData = null;
-const showChanges = guard(async (commit, to, background = false) => {
+const showChanges = guard(async (commit, to, background = false, refreshed = null) => {
   if (!view.session) { toast("no session yet"); return; }
   const load = sessionLoad;
   const query = commit ? `?commit=${encodeURIComponent(commit)}${to ? `&to=${encodeURIComponent(to)}` : ""}` : "";
@@ -5138,7 +5160,7 @@ const showChanges = guard(async (commit, to, background = false) => {
   }
   const request = ++drawerRequest;
   let data;
-  try { data = await api(at("changes") + query); }
+  try { data = refreshed || await (commit ? api(at("changes") + query) : currentChanges()); }
   catch (error) {
     if (load !== sessionLoad || request !== drawerRequest || view.drawer !== "changes") return;
     if (!background) {
@@ -5159,7 +5181,7 @@ async function revertFiles(paths) {
   if (!sure) return;
   const done = await api(at("revert-files"), { paths });
   toast(done.files.length ? `Reverted ${plural(done.files.length, "file")}` : "Nothing to revert");
-  showChanges(null, null, true);
+  await refreshChanged();
 }
 
 function drawChanges(preserve = true) {
@@ -5280,7 +5302,12 @@ function drawChanges(preserve = true) {
 const undo = guard(async () => {
   if (!view.session || !view.state) { toast("no session yet"); return; }
   if (view.state.busy) { toast("this waits until the model is done"); return; }
-  const data = await api(at("changes"));
+  const load = sessionLoad, id = view.session, pending = pendingDiff();
+  const current = () => load === sessionLoad && id === view.session;
+  if (pending) await pending.catch(() => {});
+  if (!current()) return;
+  const data = await currentChanges();
+  if (!current()) return;
   if (data.off) { notice(data.off); return; }
   if (!data.files.length) { toast("no file has changed since your last message"); return; }
   const verbs = { A: "remove ", M: "restore", D: "restore" };
@@ -5290,12 +5317,12 @@ const undo = guard(async () => {
   const about = `The files go back to how they were before “${data.label}”. `
     + "The model is told with your next message.";
   const sure = await confirmDialog("Undo these changes?", about, "Yes, restore these files", { extra: listing });
-  if (!sure) return;
+  if (!sure || !current()) return;
   const done = await api(at("undo"), {});
+  if (!current()) return;
   setState(done.state);
   toast(`${plural(done.files.length, "file")} restored`);
   await refreshChanged();
-  if (view.drawer === "changes" && !view.drawerCommit) showChanges();   // what is left to undo, if anything
 });
 
 async function rewindPreview(id, n) {

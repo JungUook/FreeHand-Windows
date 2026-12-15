@@ -247,6 +247,54 @@ def diff_fixture():
             "patch": patch, "label": "Improve the interface"}
 
 
+@pytest.mark.parametrize("first,second", [("showChanges", "refreshChanged"), ("refreshChanged", "showChanges")])
+def test_changes_drawer_and_overview_do_not_compete_for_snapshot_lock(page, first, second):
+    # A competing read gets an immediate busy reply so a slow snapshot cannot block Stop.
+    page.eval(f"window.changeData={json.dumps(diff_fixture())}; window.realApi=api; view.session='fixture'")
+    page.eval("""
+        window.collisions = 0;
+        api = async () => {
+          if (window.locked) {
+            collisions++;
+            return {off: "Another snapshot is in progress.", files: [], patch: ""};
+          }
+          if (!window.releaseRead) {
+            window.locked = true;
+            await new Promise(resolve => { window.releaseRead = resolve; });
+            window.locked = false;
+          }
+          return changeData;
+        };
+    """)
+    page.eval(f"void (window.reads = Promise.all([{first}(), {second}()]))")
+    page.eval("releaseRead(); reads")
+    assert page.eval("collisions") == 0
+    assert page.eval("Boolean(document.querySelector('.undo-these')) && view.changes.files.length === 3")
+    page.eval("api=realApi; view.session=null")
+
+
+def test_pending_diff_and_undo_do_not_follow_a_session_switch(page):
+    page.eval(f"window.changeData={json.dumps(diff_fixture())}; window.realApi=api")
+    page.eval("""
+        view.session = "old";
+        view.state = {busy: false};
+        window.paths = [];
+        api = async path => {
+          paths.push(path);
+          if (path.includes("/old/")) {
+            await new Promise(resolve => { window.releaseOld = resolve; });
+            return changeData;
+          }
+          return {files: [], patch: ""};
+        };
+        void (window.oldRequests = Promise.all([showChanges(), undo()]));
+    """)
+    page.eval("view.session='new'; window.newRead=showChanges(); releaseOld(); Promise.all([oldRequests, newRead])")
+    assert page.eval("paths") == ["/api/sessions/old/changes", "/api/sessions/new/changes"]
+    assert page.eval("!dialog.open && $('drawer-body').textContent.includes('No file has changed')")
+    page.eval("api=realApi; view.session=null; view.state=null")
+
+
 def test_diff_split_wrap_folds_current_file_and_live_refresh_position(page):
     data = diff_fixture()
     page.eval(f"window.changeData={json.dumps(data)}; window.realApi=api; "

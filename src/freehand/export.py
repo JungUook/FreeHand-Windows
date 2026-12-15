@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from freehand import __version__, session
+from freehand.history_pages import Page
 from freehand.runtime.agent import image_mime
 
 MAX_OUTPUT_LINES = 400
@@ -87,11 +88,11 @@ def _known_calls(d: Path) -> dict[str, Any]:
     return out
 
 
-def timeline(d: Path, events: list[dict[str, Any]] | None = None) -> Iterator[dict[str, Any]]:
+def timeline(d: Path, page: Page | None = None) -> Iterator[dict[str, Any]]:
     """Entries: user, shared, assistant, reasoning, bash, apply_patch, view_image, finish, edit, interrupt, refusal,
     changes, step, turn_end. A rewind (Esc Esc) takes back everything from the message it went back before."""
     out: list[dict[str, Any]] = []
-    for e in _timeline(d, events):
+    for e in _timeline(d, page):
         if e["kind"] != "rewind":
             out.append(e)
             continue
@@ -101,10 +102,11 @@ def timeline(d: Path, events: list[dict[str, Any]] | None = None) -> Iterator[di
     yield from out
 
 
-def _timeline(d: Path, events: list[dict[str, Any]] | None = None) -> Iterator[dict[str, Any]]:
+def _timeline(d: Path, page: Page | None = None) -> Iterator[dict[str, Any]]:
     pending: dict[str, Any] | None = None
     known = None
-    for ev in journal(d) if events is None else events:
+    image_offset = 0
+    for index, ev in enumerate(page.events if page else journal(d)):
         kind = ev.get("kind")
         if kind in ("user", "interrupt", "assistant", "rewind") and pending:   # a tool call that never got a result
             pending["stopped"] = kind == "interrupt"
@@ -112,11 +114,15 @@ def _timeline(d: Path, events: list[dict[str, Any]] | None = None) -> Iterator[d
             pending = None
         if kind == "user":
             text = str(ev.get("text", ""))
+            # Timestamps can repeat. Count files before applying rewinds, or use the page's original offsets.
+            count = int(ev.get("images") or 0)
+            start = page.images[index] if page and count else image_offset
+            image_offset = start + count
             if ev.get("context_only"):
                 yield {"kind": "shared", "text": text}
             else:
                 yield {"kind": "user", "text": user_text(text), "queued": bool(ev.get("queued")),
-                       "images": int(ev.get("images") or 0), "ts": ev.get("ts")}
+                       "images": count, "image_start": start, "ts": ev.get("ts")}
         elif kind == "assistant":
             text = str(ev.get("text", ""))
             if len(text) == OLD_TEXT_CUT and known is None:
@@ -287,7 +293,7 @@ def export_html(d: Path) -> str:
     except (OSError, ValueError):
         cfg = {}
     title = s.get("title") or d.name
-    images = iter(stored_images(d))
+    images = stored_images(d)
     cwd = Path(str(s.get("cwd") or "/"))
 
     def rel(path: str) -> str:
@@ -298,7 +304,8 @@ def export_html(d: Path) -> str:
     for e in timeline(d):
         k = e["kind"]
         if k == "user":
-            pics = "".join(_img(p) for p in [next(images, None) for _ in range(e["images"])] if p)
+            start = e["image_start"]
+            pics = "".join(_img(p) for p in images[start:start + e["images"]])
             label = "You" + (" · sent while the model worked" if e.get("queued") else "")
             out.append(f'<div class="entry"><div class="label">{label}</div><div class="you">{html.escape(e["text"])}'
                        f'</div>{pics}</div>')

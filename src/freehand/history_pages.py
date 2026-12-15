@@ -28,7 +28,7 @@ class Record(NamedTuple):
 class Page(NamedTuple):
     events: list[dict[str, Any]]
     first: int
-    images: dict[Any, int]
+    images: dict[int, int]  # position in events -> original image offset, including rewound attachments
     before: str | None
     parent: dict[str, Any] | None
 
@@ -146,7 +146,7 @@ class HistoryIndex:
                 for record in self.rows[start:end]:
                     event = self._read(file, record)
                     if event.get("kind") == "user" and event.get("images"):
-                        images[event.get("ts")] = record.image
+                        images[len(events)] = record.image
                     events.append(event)
                 cursor = f"{self.version}.{start}" if start else None
                 return Page(events, first, images, cursor, parent)
