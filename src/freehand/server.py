@@ -34,7 +34,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from freehand import __version__, connections, export, mcp, modelicons, session, ui, usercommands, workbench
+from freehand import __version__, connections, export, mcp, modelicons, session, ui, usercommands, window_control
+from freehand import workbench
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, filelock, providers
@@ -269,6 +270,7 @@ class Hub:
         self.build = ""                              # set by a background server (daemon.py), for its client
         self.active = time.time()                    # the last request: a background server ends once idle
         self.workbench = workbench.Workbench(self)
+        self.window_control = window_control.WindowControl()
         self.html_previews = HTMLPreviews()
         self.on_shutdown: Any = None                 # a background server: how /api/shutdown stops it
 
@@ -301,7 +303,7 @@ class Hub:
 
     def busy(self) -> bool:
         with self.lock:
-            return any(c.busy for c in self.controllers.values())
+            return self.window_control.busy() or any(c.busy for c in self.controllers.values())
 
     def idle_for(self) -> float:
         """How long nothing has run and no page has been open (0 while either)."""
@@ -486,6 +488,7 @@ class Hub:
         settings = session.load_settings()
         fresh = session.new_config(cwd or self.cwd, interactive=True)
         return {"version": __version__, "message_modes": ["steer", "queue"],
+                "window_control": window_control.SUPPORTED,
                 "cwd": current, "no_project": no_project,
                 "home": str(Path.home()), "sessions": rows,
                 "model": fresh.get("model"), "reasoning_effort": fresh.get("reasoning_effort"),
@@ -1148,6 +1151,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def post(self, parts: list[str], data: dict[str, Any]) -> dict[str, Any]:
         hub = self.hub
+        if len(parts) == 3 and parts[:2] == ["api", "window-control"]:
+            try:
+                return hub.window_control.post(parts[2], data)
+            except window_control.WindowError as exc:
+                raise ApiError(409, str(exc), "window_control") from exc
         if parts == ["api", "model-icons"]:          # the brand icons of model names, asked for in one batch
             asked = data.get("models") if isinstance(data.get("models"), list) else []
             names = [str(n)[:200] for n in asked[:1000] if n]
@@ -1319,6 +1327,7 @@ def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
             controller.closed = True
             controller.suggestions.cancel()
         hub.workbench.close()
+        hub.window_control.close()
         hub.html_previews.close()
         close()
 

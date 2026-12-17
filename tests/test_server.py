@@ -231,6 +231,16 @@ def test_only_the_page_that_holds_the_token_is_answered(client):
     assert bad.value.code == 403
 
 
+def test_window_control_requires_a_bearer_and_is_disabled_off_windows(client, monkeypatch):
+    from freehand import window_control
+    monkeypatch.setattr(window_control, "SUPPORTED", False)
+    path = "/api/window-control/windows"
+    assert client.request(path, {}, token=False)[0] == 403
+    assert client.request(path, {}, {"Origin": "https://example.org"})[0] == 403
+    assert client.request(path, {})[0] == 409
+    assert not client.request("/api/state")[1]["window_control"]
+
+
 def test_model_icons_are_public_but_static_files_still_check_the_host(client):
     with urllib.request.urlopen(f"{client.base}/api/model-icons/anthropic.svg", timeout=20) as icon:
         assert icon.status == 200 and icon.read()

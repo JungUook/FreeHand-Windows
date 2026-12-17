@@ -759,6 +759,61 @@ def _serve_page(tmp_path, srv, chrome_page):
     return httpd
 
 
+def test_window_control_shows_one_approval_and_stops_on_close(tmp_path, isolated_home, chrome_page, monkeypatch):
+    from freehand import window_control
+
+    actions = []
+    stopped = threading.Event()
+
+    def handle(self, action, data):
+        actions.append((action, data))
+        if action == "windows":
+            return {"windows": [{"title": "<b>Local editor</b>", "id": "choice"}]}
+        if action == "preview":
+            return {"image": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
+                    "+M/wHwAF/gL+Xs2+bwAAAABJRU5ErkJggg=="}
+        if action == "stop":
+            stopped.set()
+        pending = None if any(a == "approve" for a, _ in actions) else {
+            "id": "one", "control": "Edit", "step": {"action": "type", "text": "<i>hello</i>"}}
+        return {"id": "task", "inputs": 0, "retries": 1, "model": "vision", "pending": pending,
+                "state": "approval" if pending else "thinking", "message": ""}
+
+    monkeypatch.setattr(window_control, "SUPPORTED", True)
+    monkeypatch.setattr(window_control.WindowControl, "post", handle)
+    srv = FakeResponses([])
+    page = chrome_page
+    httpd = _serve_page(tmp_path, srv, page)
+    try:
+        page.wait_for("$('window-control').offsetWidth > 0")
+        page.eval("$('window-control').click()")
+        page.wait_for("dialog.querySelector('select')?.options.length === 2")
+        page.eval("""(() => {
+          dialog.querySelector('select').selectedIndex = 1;
+          const goal = dialog.querySelector('textarea');
+          goal.value = 'enter a phrase';
+          goal.dispatchEvent(new Event('input'));
+          dialog.querySelector('.row button:last-child').click();
+        })()""")
+        page.wait_for("dialog.querySelector('pre')?.textContent.includes('<i>hello</i>')")
+        page.wait_for("dialog.querySelector('.window-preview img').offsetWidth > 0")
+        assert not page.eval("Boolean(dialog.querySelector('pre i'))")
+        page.eval("dialog.querySelector('.ink:not([hidden])').click()")
+        page.wait_for("dialog.querySelector('pre').textContent === ''")
+        page.eval("dialog.close()")
+        assert stopped.wait(3)
+        assert not page.eval("dialog.querySelector('.window-preview img')?.hasAttribute('src')")
+        assert not page.eval("dialog.querySelector('textarea')?.value")
+        assert ("start", {"goal": "enter a phrase", "window": "choice"}) in actions
+        assert ("approve", {"id": "task", "approval": "one"}) in actions
+        assert ("stop", {"id": "task"}) in actions
+        assert not page.exceptions
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        srv.close()
+
+
 def test_web_e2e_the_model_is_picked_on_a_new_session_without_starting_one(tmp_path, isolated_home, chrome_page):
     # Typed on the new-session page, then the model chip: no session is made (nor the folder asked about) until the
     # message is sent, what is typed stays, and the session the message starts gets what was picked.

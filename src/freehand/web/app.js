@@ -2909,6 +2909,7 @@ async function loadOverview(cwd, current = () => true) {
   noticeFinished(data);
   if (view.cwd !== data.cwd) loadCommands(data.cwd);
   view.overview = data;
+  $("window-control").hidden = !data.window_control;
   if ((view.next?.model || view.next?.session_speed) && view.next.models_scope !== data.models_scope) {
     delete view.next.model;                          // a draft's model belongs to the connection it was picked on
     delete view.next.session_speed;
