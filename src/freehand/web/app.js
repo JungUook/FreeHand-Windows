@@ -114,19 +114,32 @@ const readResponse = async (response) => {
   return data;
 };
 
-async function api(path, body, paged = false) {
+// *how*: true for a page of history, or { paged, timeout } in milliseconds. A timeout ends the fetch, and with it gives
+// back its connection: the browser opens only six to this server, so requests stuck on a slow network (a sign-in
+// refresh, a service that does not answer) would otherwise hold them all and every other request would wait.
+async function api(path, body, how = false) {
+  const { paged = false, timeout = 0 } = how && typeof how === "object" ? how : { paged: Boolean(how) };
   const headers = { ...window.freehandAuthHeaders() };
   if (paged) headers["X-Freehand-History"] = "page";
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const options = body === undefined ? { headers } : { method: "POST", headers, body: JSON.stringify(body) };
+  const stop = timeout > 0 ? new AbortController() : null;
+  const timer = stop ? setTimeout(() => stop.abort(), timeout) : 0;
+  if (stop) options.signal = stop.signal;
   let response;
   try {
     response = await fetch(path, options);
   } catch {                                           // the browser's "Failed to fetch" says nothing to act on
+    if (stop?.signal.aborted) throw Object.assign(new Error(SLOW), { code: "timeout" });
     throw Object.assign(new Error(GONE), { code: "gone" });
+  } finally {
+    clearTimeout(timer);
   }
   return readResponse(response);
 }
+const SLOW = "Freehand's server did not answer in time. Try again in a moment.";
+// A model list that needs a sign-in refresh while the network is down could otherwise hold a connection a minute.
+const MODELS_TIMEOUT = 30000;
 const GONE = "Freehand's server cannot be reached. Is `freehand web` still running? What you typed is kept.";
 const STALE = "This page is from a server that has since restarted. Open the address `freehand web` printed "
   + "(running it again prints it); what you typed is kept.";
@@ -208,12 +221,17 @@ const withCwd = (path) => view.cwd === undefined ? path
 // must not be mistaken for the default list's (an upstream picker test holds every /api/models request it sees).
 // Errors surface as the server's message, shown inline in the connection's group.
 const fetchConnectionModels = async (id) => {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), MODELS_TIMEOUT);
   let response;
   try {
     response = await fetch(withCwd(`/api/models?connection=${encodeURIComponent(id)}`),
-                           { headers: window.freehandAuthHeaders() });
+                           { headers: window.freehandAuthHeaders(), signal: stop.signal });
   } catch {
-    throw Object.assign(new Error(GONE), { code: "gone" });
+    const late = stop.signal.aborted;
+    throw Object.assign(new Error(late ? SLOW : GONE), { code: late ? "timeout" : "gone" });
+  } finally {
+    clearTimeout(timer);
   }
   return readResponse(response);
 };
@@ -2846,7 +2864,8 @@ async function drawService(name, fresh = false) {
   if (!name || serviceLimits.asking || !(changed || (fresh && Date.now() - serviceLimits.at > 60000))) return;
   serviceLimits.asking = true;
   try {
-    const found = await api("/api/workbench/limits");
+    // the server asks the Codex app server for at most 15 s; a stuck request must not keep a connection
+    const found = await api("/api/workbench/limits", undefined, { timeout: 30000 });
     if (name !== serviceLimits.name) return;
     serviceLimits.item = (found.items || []).find((item) => item.service === name) || null;
     serviceLimits.at = Date.now();
@@ -4488,8 +4507,9 @@ const chooseNext = (key, value, scope) => {
 // One panel from the chip, as model pickers go: a search, the models, and the reasoning effort under them. It opens
 // at once with the list fetched last (the server keeps it too: a gateway's takes seconds), and a fresh list, fetched
 // as it opens, takes its place.
-const fetchModels = () => (view.session ? api(at("models"))
-  : api(withCwd("/api/models")).then((got) => ({ ...got, current: nextModel().model })));
+const fetchModels = () => (view.session ? api(at("models"), undefined, { timeout: MODELS_TIMEOUT })
+  : api(withCwd("/api/models"), undefined, { timeout: MODELS_TIMEOUT })
+    .then((got) => ({ ...got, current: nextModel().model })));
 
 const modelsScope = () => (view.session ? view.state : view.overview)?.models_scope;
 const modelsContext = () => JSON.stringify([view.session, modelsScope()]);
@@ -4577,7 +4597,8 @@ const applySpeed = guard(async (arg, current, previous) => {
   if (!info) { notice("Session speed requires an OpenAI Responses connection."); return; }
   const speed = ({ on: "fast", off: "standard", reset: "inherit", "": info.fast ? "standard" : "fast" })[arg];
   if ((speed === "fast" || arg === "status") && info.supported == null) {
-    const data = await api(view.session ? at("models?check_fast=1") : withCwd("/api/models?check_fast=1"));
+    const data = await api(view.session ? at("models?check_fast=1") : withCwd("/api/models?check_fast=1"), undefined,
+      { timeout: MODELS_TIMEOUT });
     if (!current() || data.models_scope !== modelsScope()) return;
     view.fastModels = data.speed?.models;
   }
@@ -6673,13 +6694,14 @@ window.addEventListener("hashchange", () => {
   }
   // the sidebar follows sessions working elsewhere: often while any works, rarely otherwise
   // (and, while one works, in a tab out of sight too: its end is what a notification says)
-  let last = Date.now();
+  let last = Date.now(), polling = null;
   setInterval(() => {
     const working = sessionGroups(view.overview).some((p) => p.sessions.some((s) => s.busy));
     if (document.hidden && !working) return;
     if (!document.hidden && ($("sessions").contains(document.activeElement) || document.querySelector(".pop"))) return;
     if (!working && Date.now() - last < 20000) return;
+    if (polling) return;            // the last one still waits: more would only queue behind it, a connection each
     last = Date.now();
-    loadOverview().catch(() => {});
+    polling = loadOverview().catch(() => {}).finally(() => { polling = null; });
   }, 3000);
 })();

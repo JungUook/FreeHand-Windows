@@ -3,6 +3,8 @@ import json
 import os
 import stat
 import sys
+import threading
+import time
 
 import pytest
 
@@ -138,3 +140,70 @@ def test_usage_rows_say_which_service_and_whether_a_plan_paid(client):
     config.update(provider="openai-responses", api_base="https://api.openai.com/v1")
     (c.dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
     assert (row()["service"], row()["plan"]) == ("ChatGPT plan", True)
+
+
+def test_requests_that_come_while_one_is_asking_share_its_answer(monkeypatch):
+    """Each request would otherwise start another app server, and a slow one holds a page connection per request."""
+    limits._cache.clear()
+    calls, asking, release = [], threading.Event(), threading.Event()
+
+    def slow():
+        calls.append(1)
+        asking.set()
+        assert release.wait(10)
+        return {"state": "ok", "windows": []}
+    monkeypatch.setitem(limits.READERS, "chatgpt", slow)
+    answers = []
+    threads = [threading.Thread(target=lambda: answers.append(limits.read("chatgpt", fresh=True))) for _ in range(3)]
+    threads[0].start()
+    assert asking.wait(10)
+    for thread in threads[1:]:
+        thread.start()
+    time.sleep(.3)
+    release.set()
+    for thread in threads:
+        thread.join(10)
+    assert len(calls) == 1 and len(answers) == 3 and all(answer is answers[0] for answer in answers)
+    limits._cache.clear()
+
+
+def _alive(pid):
+    import ctypes
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel.OpenProcess(0x1000, False, pid)        # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False
+    code = ctypes.c_ulong()
+    kernel.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code))
+    kernel.CloseHandle(ctypes.c_void_p(handle))
+    return code.value == 259                               # STILL_ACTIVE
+
+
+@pytest.mark.skipif(os.name != "nt", reason="npm's .cmd launcher and the process tree behind it are Windows'")
+def test_a_silent_app_server_behind_a_cmd_launcher_is_ended_at_the_timeout(tmp_path, monkeypatch):
+    """codex.cmd runs cmd.exe, then node, then the server, which keeps the pipes: ending cmd.exe alone left the
+    request waiting for as long as the server lived."""
+    pidfile = tmp_path / "server.pid"
+    server = tmp_path / "silent.py"
+    server.write_text(f"import os, time\nopen({str(pidfile)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n")
+    launcher = tmp_path / "launcher.py"
+    launcher.write_text(f"import subprocess, sys\nsys.exit(subprocess.call([sys.executable, {str(server)!r}]))\n")
+    shim = tmp_path / "codex.cmd"
+    shim.write_text(f'@"{sys.executable}" "{launcher}" %*\r\n')
+    monkeypatch.setattr(limits, "find_codex", lambda: str(shim))
+    monkeypatch.setattr(limits, "CODEX_TIMEOUT_S", 2)
+    limits._cache.clear()
+    pid = None
+    try:
+        started = time.monotonic()
+        found = limits.chatgpt()
+        took = time.monotonic() - started
+        assert found["state"] == "error" and "did not answer within 2 s" in found["detail"]
+        assert took < 15
+        pid = int(pidfile.read_text())
+        assert not _alive(pid)
+    finally:
+        if pid and _alive(pid):
+            os.kill(pid, 9)
+        limits._cache.clear()

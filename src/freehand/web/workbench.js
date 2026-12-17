@@ -102,12 +102,12 @@
     if (change) node.addEventListener("change", () => change(node.value));
     return node;
   };
-  const request = (name, data = {}, sid = view.session) => {
+  const request = (name, data = {}, sid = view.session, how = false) => {
     const query = new URLSearchParams({ ...(sid ? { session: sid } : {}), ...data });
-    return api(`/api/workbench/${name}?${query}`);
+    return api(`/api/workbench/${name}?${query}`, undefined, how);
   };
-  const post = async (name, data = {}, sid = view.session) => {
-    const result = await api(`/api/workbench/${name}`, { session: sid, ...data });
+  const post = async (name, data = {}, sid = view.session, how = false) => {
+    const result = await api(`/api/workbench/${name}`, { session: sid, ...data }, how);
     // Saving stays independent of the network, whichever editor submitted the connection.
     if (name === "connection" && result.check_required) checkConnection(result.id, sid, true);
     if (name === "connection" && data.operation === "delete") connectionChecks.delete(data.id);
@@ -139,11 +139,15 @@
     connectionChecks.set(id, check);
     check.promise = (async () => {
       let timer;
+      const late = () => Object.assign(new Error("Connection check timed out. Try again later."),
+        { code: "discovery_timeout" });
       try {
-        // Bound what the person waits for even during DNS resolution or a sign-in refresh.
-        const got = await Promise.race([post("connection-models", { id }, sid), new Promise((resolve, reject) => {
-          timer = setTimeout(() => reject(Object.assign(new Error("Connection check timed out. Try again later."),
-            { code: "discovery_timeout" })), 5000);
+        // Bound what the person waits for even during DNS resolution or a sign-in refresh. The request is also
+        // ended, not only no longer waited for: one still open holds one of the page's six connections to the server.
+        const asked = post("connection-models", { id }, sid, { timeout: 5000 })
+          .catch((error) => { throw error.code === "timeout" ? late() : error; });
+        const got = await Promise.race([asked, new Promise((resolve, reject) => {
+          timer = setTimeout(() => reject(late()), 5000);
         })]);
         check.models = got.models;
         check.metadata = got.metadata;
@@ -1174,7 +1178,8 @@
           planLimits(shown, () => loadLimits(true))] : []));
       };
       const loadLimits = async (fresh) => {
-        const found = await request("limits", fresh ? { fresh: 1 } : {}).catch(() => ({ items: [] }));
+        const found = await request("limits", fresh ? { fresh: 1 } : {}, view.session, { timeout: 30000 })
+          .catch(() => ({ items: [] }));
         if (!active(body)) return;
         limitItems = found.items;
         drawLimits();

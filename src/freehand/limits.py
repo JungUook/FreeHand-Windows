@@ -15,6 +15,7 @@ signed in; its numbers are those of the account Codex is signed in to.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from freehand.runtime import shellenv
@@ -34,6 +35,7 @@ CODEX_INSTALL = "npm install -g @openai/codex"
 CODEX_LOGIN = "codex login"
 
 _cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_pending: dict[str, threading.Event] = {}         # the services being asked right now
 _lock = threading.Lock()
 
 
@@ -89,9 +91,25 @@ def install_codex() -> dict[str, Any]:
 
 def _rpc(command: list[str], calls: list[tuple[str, dict[str, Any] | None]], timeout: float) -> list[dict[str, Any]]:
     """Run an app server over standard input and output (a JSON object a line) and return the reply to each call."""
-    proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            text=True, encoding="utf-8", **_helper_options(command[0]))
-    timer = threading.Timer(timeout, proc.kill)         # a server that never answers must not hold the request
+    options: dict[str, Any] = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL,
+                               "text": True, "encoding": "utf-8", **_helper_options(command[0])}
+    if os.name == "nt":
+        # npm's codex.cmd runs cmd.exe, which runs node, which runs the native app server with the pipes inherited:
+        # ending cmd.exe alone leaves the server holding stdout, and the read below would never end. A job ends them
+        # all. It sets its own creation flags (no window included).
+        options.pop("creationflags", None)
+        proc = shellenv.launch(command, **options)
+        stop: Callable[[], None] = lambda: shellenv.kill_group(proc)
+    else:
+        proc = subprocess.Popen(command, **options)
+        stop = proc.kill
+    expired = threading.Event()
+
+    def expire() -> None:
+        expired.set()
+        with contextlib.suppress(OSError):
+            stop()
+    timer = threading.Timer(timeout, expire)            # a server that never answers must not hold the request
     timer.start()
     try:
         def send(obj: dict[str, Any]) -> None:
@@ -110,18 +128,24 @@ def _rpc(command: list[str], calls: list[tuple[str, dict[str, Any] | None]], tim
                     return data
             raise OSError("the app server closed before it answered")
 
-        send({"id": 0, "method": "initialize", "params": {"clientInfo": {
-            "name": "freehand", "title": "Freehand", "version": __version__}}})
-        reply(0)
-        send({"method": "initialized"})
-        out = []
-        for n, (method, params) in enumerate(calls, 1):
-            send({"id": n, "method": method, **({"params": params} if params is not None else {})})
-            out.append(reply(n))
-        return out
+        try:
+            send({"id": 0, "method": "initialize", "params": {"clientInfo": {
+                "name": "freehand", "title": "Freehand", "version": __version__}}})
+            reply(0)
+            send({"method": "initialized"})
+            out = []
+            for n, (method, params) in enumerate(calls, 1):
+                send({"id": n, "method": method, **({"params": params} if params is not None else {})})
+                out.append(reply(n))
+            return out
+        except (OSError, ValueError):
+            if expired.is_set():
+                raise OSError(f"the app server did not answer within {timeout:g} s") from None
+            raise
     finally:
         timer.cancel()
-        proc.kill()
+        with contextlib.suppress(OSError):
+            stop()
         proc.wait()
 
 
@@ -192,7 +216,25 @@ def read(service: str, fresh: bool = False) -> dict[str, Any] | None:
         hit = _cache.get(service)
         if hit and not fresh and now - hit[0] < CACHE_S:
             return hit[1]
-    value = {**reader(), "checked": now}
-    with _lock:
-        _cache[service] = (now, value)
-    return value
+        pending = _pending.get(service)
+        mine = pending is None
+        if mine:
+            pending = _pending[service] = threading.Event()
+    if not mine:
+        # Requests that come while one is asking get its answer: each would start another app server, and a slow
+        # one would then hold one of the page's few connections per request.
+        if pending.wait(CODEX_TIMEOUT_S + 15):
+            with _lock:
+                hit = _cache.get(service)
+            if hit:
+                return hit[1]
+    try:
+        value = {**reader(), "checked": now}
+        with _lock:
+            _cache[service] = (now, value)
+        return value
+    finally:
+        if mine:
+            with _lock:
+                _pending.pop(service, None)
+            pending.set()

@@ -113,6 +113,30 @@ def test_timeout_is_nonblocking_and_late_success_does_not_clear_it(client, edito
     editor.wait_for(STATUS + ".includes('1 models found')")
 
 
+
+def test_a_check_ends_its_request_when_it_gives_up(client, editor):
+    """Ended, not only no longer waited for: an open request holds one of the page's six connections to the server,
+    and checks retried against a stalled network used to take them all, so every other request waited."""
+    editor.eval("window.hows = []; api = (path, body, how) => path === '/api/workbench/connection-models' ? "
+                "(hows.push(how), new Promise(() => {})) : originalApi(path, body, how)")
+    save_address(editor)
+    editor.wait_for("hows.length === 1")
+    assert editor.eval("hows[0] ? hows[0].timeout : null") == 5000
+    editor.wait_for(STATUS + ".includes('timed out')", timeout=8)
+
+
+def test_a_request_with_a_timeout_is_aborted_and_says_so(editor):
+    result = editor.eval("""(async () => {
+      const real = window.fetch;
+      let aborted = false;
+      window.fetch = (path, options) => new Promise((resolve, reject) => options.signal.addEventListener("abort",
+        () => { aborted = true; reject(new DOMException("aborted", "AbortError")); }));
+      try { await originalApi("/api/state", undefined, { timeout: 50 }); return ["answered"]; }
+      catch (error) { return [error.code, aborted]; }
+      finally { window.fetch = real; }
+    })()""")
+    assert result == ["timeout", True]
+
 def test_failed_check_is_inline_translated_and_does_not_undo_save(client, editor):
     editor.eval("document.documentElement.lang = 'zh-CN'")
     settings.edit(editor, "Endpoint", "http://localhost:9001/v1")

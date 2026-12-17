@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import stat
+import threading
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -193,3 +197,99 @@ def test_the_home_is_private_to_its_owner_even_if_an_older_version_left_it_open(
     monkeypatch.setenv("FREEHAND_HOME", str(old))
     auth.home()
     assert stat.S_IMODE(old.stat().st_mode) == 0o700
+
+
+# ---- a token endpoint that is slow or unreachable must not hold up the rest ------------------------------------------
+def rotated(access="access-1", refresh="refresh-1"):
+    return {"access_token": access, "refresh_token": refresh, "expires_in": 3600, "token_type": "Bearer",
+            "scope": "openid chatgpt.tokens.use.direct"}
+
+
+@pytest.mark.parametrize("answer", ["unreachable", "rotated"])
+def test_a_key_save_does_not_wait_for_a_refresh_and_survives_it(isolated_home, monkeypatch, answer):
+    """The refresh holds only its own lock across the network: a key saved meanwhile is neither delayed nor lost."""
+    signed_in_store(isolated_home, expires_in=10)
+    monkeypatch.setattr(auth, "_refresh_failures", {}, raising=False)
+    asked, release = threading.Event(), threading.Event()
+
+    def token_endpoint(url, fields, timeout=60):
+        asked.set()
+        assert release.wait(30)
+        if answer == "unreachable":
+            raise urllib.error.URLError("timed out")
+        return rotated()
+    monkeypatch.setattr(auth, "post_form", token_endpoint)
+    outcome = []
+
+    def refresh():
+        try:
+            outcome.append(auth.Store().access_token())
+        except auth.AuthError as exc:
+            outcome.append(exc)
+    refresher = threading.Thread(target=refresh)
+    refresher.start()
+    unblock = threading.Timer(8, release.set)      # a save stuck behind the refresh would otherwise wait for good
+    unblock.start()
+    try:
+        assert asked.wait(10)
+        started = time.monotonic()
+        assert auth.Store().set_api_key("OPENAI_API_KEY", "fixture-key") is True
+        assert time.monotonic() - started < 5
+    finally:
+        unblock.cancel()
+        release.set()
+        refresher.join(30)
+    store = auth.Store()
+    assert store.api_keys() == {"OPENAI_API_KEY": "fixture-key"}
+    if answer == "unreachable":
+        assert isinstance(outcome[0], auth.AuthError) and store.active()["refresh_token"] == "refresh-0"
+    else:
+        assert outcome == ["access-1"] and store.active()["refresh_token"] == "refresh-1"
+
+
+def test_after_a_refresh_cannot_reach_the_server_the_ones_behind_it_fail_at_once(isolated_home, monkeypatch):
+    signed_in_store(isolated_home, expires_in=10)
+    monkeypatch.setattr(auth, "_refresh_failures", {}, raising=False)
+    calls = []
+
+    def unreachable(url, fields, timeout=60):
+        calls.append(url)
+        raise urllib.error.URLError("unreachable")
+    monkeypatch.setattr(auth, "post_form", unreachable)
+    for _ in range(3):
+        with pytest.raises(auth.AuthError, match="URLError"):
+            auth.Store().access_token()
+    assert len(calls) == 1                  # each would otherwise wait out the network timeout again, one by one
+    monkeypatch.setattr(auth, "REFRESH_RETRY_S", 0)
+    with pytest.raises(auth.AuthError):
+        auth.Store().access_token()
+    assert len(calls) == 2                  # tried again once the pause is over
+
+
+def test_a_refresh_answered_after_a_sign_out_does_not_sign_back_in(isolated_home, monkeypatch):
+    signed_in_store(isolated_home, expires_in=10)
+    store = auth.Store()
+
+    def answered_late(url, fields, timeout=60):
+        data = store.load()                 # the person signs out while the request is out
+        auth._clear_tokens(data["accounts"]["user-1"])
+        store.save(data)
+        return rotated()
+    monkeypatch.setattr(auth, "post_form", answered_late)
+    with pytest.raises(auth.NeedLogin):
+        store.access_token()
+    assert "refresh_token" not in store.active()
+
+
+def test_a_reused_refresh_token_takes_the_tokens_another_process_just_saved(isolated_home, monkeypatch):
+    signed_in_store(isolated_home, expires_in=10)
+    store = auth.Store()
+
+    def raced(url, fields, timeout=60):
+        data = store.load()                 # another Freehand refreshed first
+        auth._apply_token_response(data["accounts"]["user-1"], rotated("access-other", "refresh-other"))
+        store.save(data)
+        raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(b'{"error": "refresh_token_reused"}'))
+    monkeypatch.setattr(auth, "post_form", raced)
+    assert store.access_token() == "access-other"
+    assert store.active()["refresh_token"] == "refresh-other"

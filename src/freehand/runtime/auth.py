@@ -250,10 +250,12 @@ class Store:
             return True
 
     @contextlib.contextmanager
-    def _locked(self) -> Iterator[None]:
-        """Serialize refreshes across processes: refresh tokens rotate, and a race invalidates one of them."""
+    def _locked(self, name: str = "auth.lock") -> Iterator[None]:
+        """auth.lock guards each read-modify-write of auth.json and is held only for that. auth.refresh.lock
+        serializes refreshes across processes (refresh tokens rotate, and a race invalidates one of them) and is
+        held across the network, so a token endpoint that does not answer never holds up a key save or a sign-out."""
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with open(self.root / "auth.lock", "a") as f:
+        with open(self.root / name, "a") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             yield
 
@@ -262,34 +264,73 @@ class Store:
         acct = self.active()
         if not acct or not acct.get("refresh_token"):
             raise NeedLogin("not signed in with ChatGPT; run `freehand login`")
-        if not force_refresh and float(acct.get("expires_at") or 0) - REFRESH_MARGIN_S > time.time():
+        if not force_refresh and _fresh(acct):
             return acct["access_token"]
         seen = acct.get("access_token")
-        with self._locked():
-            data = self.load()                       # another process may have refreshed while we waited
-            acct = data["accounts"].get(data["active"]) if data["active"] else None
+        with self._locked("auth.refresh.lock"):
+            with self._locked():             # an older Freehand refreshes under auth.lock: wait for it to finish
+                data = self.load()           # another process may have refreshed while we waited
+            subject = data["active"]
+            acct = data["accounts"].get(subject) if subject else None
             if not acct or not acct.get("refresh_token"):
                 raise NeedLogin("not signed in with ChatGPT; run `freehand login`")
-            fresh = float(acct.get("expires_at") or 0) - REFRESH_MARGIN_S > time.time()
-            if fresh and (not force_refresh or acct.get("access_token") != seen):
+            if _fresh(acct) and (not force_refresh or acct.get("access_token") != seen):
                 return acct["access_token"]
+            # Requests queued behind a refresh that could not reach the server would each wait out the same timeout.
+            failure_key = (str(self.path), str(subject))
+            with _refresh_failures_lock:
+                failed = _refresh_failures.get(failure_key)
+            if failed and time.monotonic() - failed[0] < REFRESH_RETRY_S:
+                raise AuthError(failed[1])
+            sent = acct["refresh_token"]
             try:
                 token = post_form(f"{auth_base()}/api/accounts/oauth/token", {
                     "grant_type": "refresh_token", "client_id": acct["client_id"],
-                    "refresh_token": acct["refresh_token"], "resource": RESOURCE},
+                    "refresh_token": sent, "resource": RESOURCE},
                     timeout=timeout)                # no scope: keep the grant
             except urllib.error.HTTPError as exc:
                 code = error_code(exc.read().decode("utf-8", "replace"))
                 if code in TERMINAL_REFRESH_ERRORS:
-                    _clear_tokens(acct)
-                    self.save(data)
+                    acct, cleared = self._settle(subject, sent, _clear_tokens)
+                    if not cleared and acct and acct.get("refresh_token") and _fresh(acct):
+                        return acct["access_token"]          # signed in or refreshed elsewhere meanwhile
                     raise NeedLogin(f"the ChatGPT sign-in is no longer valid ({code}); run `freehand login`") from None
                 raise AuthError(f"token refresh failed (HTTP {exc.code}, {code or 'no error code'})") from None
-            except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError) as exc:
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+                message = f"token refresh failed ({exc.__class__.__name__})"
+                with _refresh_failures_lock:
+                    _refresh_failures[failure_key] = (time.monotonic(), message)
+                raise AuthError(message) from None
+            except ValueError as exc:
                 raise AuthError(f"token refresh failed ({exc.__class__.__name__})") from None
-            _apply_token_response(acct, token)
-            self.save(data)
+            with _refresh_failures_lock:
+                _refresh_failures.pop(failure_key, None)
+            acct, _ = self._settle(subject, sent, lambda record: _apply_token_response(record, token))
+            if not acct or not acct.get("refresh_token") or not acct.get("access_token"):
+                raise NeedLogin("not signed in with ChatGPT; run `freehand login`")   # signed out meanwhile
             return acct["access_token"]
+
+    def _settle(self, subject: str, sent: str,
+                change: Callable[[dict[str, Any]], Any]) -> tuple[dict[str, Any] | None, bool]:
+        """Apply a refresh's outcome to the account as it is now, which the network wait did not lock. When its
+        tokens changed meanwhile (a sign-out, a new sign-in) they are left as they are; says whether it applied."""
+        with self._locked():
+            data = self.load()
+            acct = data["accounts"].get(subject)
+            if not acct or acct.get("refresh_token") != sent:
+                return acct, False
+            change(acct)
+            self.save(data)
+            return acct, True
+
+
+REFRESH_RETRY_S = 30            # after a refresh could not reach the server, others fail at once for this long
+_refresh_failures: dict[tuple[str, str], tuple[float, str]] = {}
+_refresh_failures_lock = threading.Lock()
+
+
+def _fresh(acct: dict[str, Any]) -> bool:
+    return float(acct.get("expires_at") or 0) - REFRESH_MARGIN_S > time.time()
 
 
 def _clear_tokens(acct: dict[str, Any]) -> None:
