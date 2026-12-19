@@ -19,8 +19,9 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import export, hooks, inputs, session, ui
+from freehand import attachments, export, hooks, inputs, session, ui
 from freehand.history_pages import HistoryIndex, Page, StalePage
+from freehand.runtime import imagefiles
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
@@ -30,7 +31,7 @@ from freehand.runtime import filelock as fcntl, providers
 OUTPUT_MAX = 20000            # characters of a command's output sent to an interface; the whole is in the session
 TAIL_EVERY_S = 0.2            # how often a running command's output file is read for the interface
 WATCH_EVERY_S = 0.5           # how often the journal is looked at for what another Freehand process does
-IMAGES_MAX = 8
+IMAGES_MAX = attachments.IMAGES_MAX
 
 
 
@@ -296,6 +297,7 @@ class Controller:
                 "retry": self.retry, "transport_notice": self.transport_notice,
                 "elsewhere": bool(self.elsewhere and not self.busy),
                 "pinned": bool(info.get("pinned")), "archived": bool(info.get("archived")),
+                "image_max_bytes": attachments.budget(cfg),
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
                 "speed": session.speed_info(cfg), "last_speed": m.get("last_speed"),
                 "efforts": session.model_efforts(cfg, self.pending.get("model") or cfg.get("model")),
@@ -387,15 +389,19 @@ class Controller:
         """What this process wrote to the journal is not another's work."""
         self.journal_size = self._journal_size()
 
-    def history_page(self, before: str | None = None) -> dict[str, Any]:
+    def history_page(self, before: str | None = None, *, sent_only: bool = False) -> dict[str, Any]:
         try:
-            page = self.history_index.page(before)
+            page = self.history_index.page(before, sent_only=sent_only)
         except StalePage:
             raise ControlError("This conversation changed. Reopen it to see the updated history.") from None
+        if sent_only:
+            sent = [e["text"] for e in export.timeline(self.dir, page) if e["kind"] == "user"]
+            return {"sent": sent, "older": page.before}
         parent = page.parent
         continuation = ({"n": page.first - 1, "text": export.user_text(parent.get("text", "")),
                          "at": parent.get("ts")} if parent else None)
-        return {"history": history(self.dir, page), "before": page.before, "continuation": continuation}
+        return {"history": history(self.dir, page), "before": page.before, "continuation": continuation,
+                "previews": page.previews, "older": page.before}
 
     def watch(self) -> None:
         """Follow another process's turn: when the journal grows while nothing runs here, the page gets the session
@@ -1085,7 +1091,7 @@ class Controller:
         for name in ("config.json", "prompt.md", "snapshots.json"):
             if (self.dir / name).exists():
                 shutil.copy2(self.dir / name, d / name)
-        for name in ("images", "snapshots.git"):
+        for name in ("images", imagefiles.DIRECTORY, "snapshots.git"):
             if (self.dir / name).is_dir():
                 shutil.copytree(self.dir / name, d / name)
         (d / "log").mkdir(exist_ok=True)

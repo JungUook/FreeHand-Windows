@@ -640,14 +640,16 @@
         } else await refresh();
       };
       const remote = async (action) => {
+        const where = action === "push" && data.push_to ? ` Push goes to ${data.push_to}.` : "";
         if (await danger(cap(action), "Use this branch's configured remote? Git credentials and hooks are used. "
-          + "Pull is fast-forward only; push never force-pushes.", cap(action))) {
+          + "Pull is fast-forward only; push never force-pushes." + where, cap(action))) {
           let upstream = "";
           if (action === "push" && !data.upstream) {
             upstream = await askText("Set upstream", "Remote name for this branch", data.remotes[0] || "origin");
             if (!upstream) return;
           }
-          await op(action, { confirm: true, upstream });
+          await op(action, { confirm: true, upstream,
+            ...(action === "push" && data.push_to && !upstream ? { expect: data.push_to } : {}) });
         }
       };
       const summary = el("span", "git-branch");
@@ -701,6 +703,11 @@
             name.replaceChildren(el("span", `git-st st-${code[0] === "?" ? "U" : code[0]}`, code), el("span", "",
               f.path));
             const line = row(check, name);
+            if (f.unchecked) {
+              line.title = tr("A content filter this repository configures was not run, so this file may not have "
+                + "changed", "此仓库配置的内容过滤器未运行，该文件可能并未改动");
+              line.append(el("span", "git-unchecked", tr("not checked", "未计算")));
+            }
             line.dataset.path = f.path;
             if (f.index !== " " && f.index !== "?") line.append(button("Staged", () => show(f, true)));
             list.append(line);
@@ -2410,6 +2417,8 @@
         if (fields.model.value.trim() !== selectedModel) throw new Error(tr(
           "The selected model changed. Review its limits and save again.", "所选模型已更改，请确认限额后重新保存。"));
         const next = { provider: provider.value, auth: authentication.value };
+        // Preserve advanced image budgets that have no dedicated form field.
+        if (values.image_max_bytes) next.image_max_bytes = values.image_max_bytes;
         if (!modelOnly) next.unbounded_connection_retries = network;
         const overrides = Object.create(null);
         for (const entry of modelRows.filter((r) => r.box.isConnected)) {
@@ -2417,6 +2426,8 @@
           if (!id || Object.hasOwn(overrides, id)) throw new Error(tr(
             "Each override needs a unique model ID.", "每项覆盖需要填写不重复的模型 ID。"));
           overrides[id] = {};
+          const bytes = values.model_options?.[id]?.image_max_bytes;
+          if (bytes) overrides[id].image_max_bytes = bytes;
           for (const [key, input] of Object.entries(entry.inputs)) {
             const value = input.value.trim();
             if (!value || (key === "service_tier" && provider.value !== "openai-responses")) continue;

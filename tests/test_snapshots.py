@@ -1,8 +1,8 @@
 """Per-turn snapshots and /undo."""
 from __future__ import annotations
 
+import os
 import re
-
 import subprocess
 import time
 from pathlib import Path
@@ -69,7 +69,7 @@ def test_a_diff_names_a_file_with_chinese_in_its_name_as_it_is(tmp_path):
     (tmp_path / "session").mkdir()
     snaps = Snapshots(tmp_path / "session", work)
     assert snaps.checkpoint("write docs")
-    (work / "docs" / "说明.md").write_text("这个文件\n")
+    (work / "docs" / "说明.md").write_text("这个文件\n", encoding="utf-8")
     d = snaps.diff(snaps.entries()[-1]["commit"])
     assert [f["path"] for f in d["files"]] == ["docs/说明.md"]
     assert "b/docs/说明.md" in d["patch"] and "\\350" not in d["patch"]      # git quotes it as "\350\257…" else
@@ -349,6 +349,27 @@ def test_rewind_takes_back_only_the_turns_lines_and_keeps_edits_made_between_the
     assert (work / "a.txt").read_text() == LINES.replace("line 8", "mine 8").replace("line 5", "mine 5")
     assert (work / "b.txt").read_text() == "b0\n"
     assert snaps.entries() == [] and snaps.overwritten is None
+
+
+def test_rewind_keeps_edits_to_other_files_when_the_turn_touched_a_name_git_reads_as_a_glob(tmp_path):
+    # Why: a bare `git checkout -- *.txt` expands the pathspec and overwrites files the turn never touched.
+    special, other = ("[ab].txt", "b.txt") if os.name == "nt" else ("*.txt", "sub/b.txt")
+    work, sess = tmp_path / "work", tmp_path / "home" / "sessions" / "s1"
+    work.mkdir()
+    (work / "sub").mkdir()
+    (work / special).write_text("star0\n")
+    (work / other).write_text("b0\n")
+    sess.mkdir(parents=True)
+    snaps = Snapshots(sess, work)
+    c1 = snaps.checkpoint("turn 1")
+    (work / special).write_text("star-agent\n")
+    snaps.finish(c1, snaps.diff(c1, max_chars=0)["to"])
+    (work / other).write_text("b-human\n")
+
+    snaps.restore_to(c1, require_end=True)
+
+    assert (work / special).read_text() == "star0\n"
+    assert (work / other).read_text() == "b-human\n"
 
 
 def test_the_same_lines_changed_between_turns_stop_the_rewind_until_forced_and_can_be_put_back(tmp_path):

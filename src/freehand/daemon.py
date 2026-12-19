@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from freehand.runtime import auth, filelock
+from freehand.runtime import auth, filelock, pylaunch
 
 # a server with nothing running and no page open this long ends (FREEHAND_WEB_IDLE_S: for tests)
 IDLE_S = float(os.environ.get("FREEHAND_WEB_IDLE_S") or 600)
@@ -128,12 +128,12 @@ def ensure(cwd: Path) -> dict[str, Any]:
         pass
     log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(log_fd, "ab") as log:
-        prefix = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, "-m", "freehand"]
-        args = [*prefix, "web", "--daemon"]
+        command = ([sys.executable, "web", "--daemon"] if getattr(sys, "frozen", False)
+                   else pylaunch.module_command("freehand", "web", "--daemon"))
         if os.name == "nt":
-            args.extend(["--cwd", str(cwd.resolve())])
-        subprocess.Popen(args, cwd=str(auth.home() if os.name == "nt" else cwd), stdin=subprocess.DEVNULL,
-                         stdout=log, stderr=log, start_new_session=True,
+            command.extend(["--cwd", str(cwd.resolve())])
+        subprocess.Popen(command, cwd=str(auth.home() if os.name == "nt" else cwd), stdin=subprocess.DEVNULL,
+                         env=pylaunch.child_env(), stdout=log, stderr=log, start_new_session=True,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     end = time.time() + START_TIMEOUT_S
     while time.time() < end:

@@ -27,6 +27,7 @@ const ICONS = {
   trash: "M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3",
   pencil: "M4 20l4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20zM14 7l3 3",
   copy: "M9 9h10v10H9zM5 15V5h10",
+  download: "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5",
   rewind: "M4.5 9.5A8 8 0 1 1 6 16.5M4 4.5v5h5",
   branch: "M6 4v10M6 20a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM18 9.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM18 9.5c0 5-6 4-11 7",
   pin: "M9 4h6M10 4v5.5L7 13h10l-3-3.5V4M12 13v7",
@@ -203,14 +204,17 @@ const fetchBlob = async (path) => {
   }
   return response.blob();
 };
-const saveBlob = (blob, name) => {
-  const url = URL.createObjectURL(blob);
+const saveURL = (url, name) => {
   const a = el("a");
   a.href = url;
   a.download = name;
   document.body.append(a);
   a.click();
   a.remove();
+};
+const saveBlob = (blob, name) => {
+  const url = URL.createObjectURL(blob);
+  saveURL(url, name);
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 };
 const locationBody = () => view.cwd === null ? { project: null } : { cwd: view.cwd };
@@ -434,7 +438,7 @@ function applyTheme(theme = "dark") {
   else delete document.documentElement.dataset.theme;
 }
 
-// A small menu next to what was clicked: [label, action, cls] rows, "-" for a rule, a bare string for a heading.
+// Menu rows: [label, action, cls, shortcut], "-" for a rule, a bare string for a heading.
 function closeMenus() {
   document.querySelectorAll(".pop").forEach((p) => { if (p._cleanup) p._cleanup(); p.remove(); });
   document.querySelectorAll("[data-menu].open").forEach((b) => b.classList.remove("open"));
@@ -468,7 +472,7 @@ function leaveMenu() {
 function watchMenu(pop, anchor) {
   const away = (event) => {
     const trigger = event.target.closest?.("[data-menu]");
-    if (pop.contains(event.target) || anchor.contains(event.target) || (trigger && sameMenu(trigger))) return;
+    if (pop.contains(event.target) || anchor?.contains(event.target) || (trigger && sameMenu(trigger))) return;
     closeMenus();
   };
   const resized = () => {
@@ -490,8 +494,8 @@ function growFrom(pop, box, left, below) {
   pop.style.transformOrigin = `${Math.round(x)}px ${below ? "top" : "bottom"}`;
 }
 
-function popMenu(anchor, rows, cls = "") {
-  if (toggleMenuClosed(anchor)) return;
+function popMenu(anchor, rows, cls = "", point = null) {
+  if (!point && toggleMenuClosed(anchor)) return;
   closeMenus();
   view.menuFrom = anchor;
   anchor.setAttribute("aria-expanded", "true");
@@ -500,11 +504,15 @@ function popMenu(anchor, rows, cls = "") {
   for (const row of rows) {
     if (row === "-") { pop.append(el("hr")); continue; }
     if (typeof row === "string") { pop.append(el("div", "sub", row)); continue; }
-    const [label, action, cls] = row;
+    const [label, action, cls, shortcut] = row;
     const button = el("button", cls || "");
     button.append(label);
+    if (shortcut) button.append(el("kbd", "", shortcut));
     button.type = "button";
-    button.addEventListener("click", () => { closeMenus(); action(); });
+    button.addEventListener("click", () => {
+      if (point) leaveMenu(); else closeMenus();
+      action();
+    });
     pop.append(button);
   }
   pop.tabIndex = -1;
@@ -533,15 +541,23 @@ function popMenu(anchor, rows, cls = "") {
       items[next]?.focus();
     }
   });
-  document.body.append(pop);
+  // A context menu must live inside its modal; the rest of the page is inert.
+  const parent = point && anchor.closest("dialog");
+  (parent || document.body).append(pop);
   setTimeout(() => { if (pop.isConnected) pop.focus({ preventScroll: true }); });
+  watchMenu(pop, point ? null : anchor);
+  if (point) {
+    pop.style.left = `${Math.max(8, Math.min(point.clientX, innerWidth - pop.offsetWidth - 8))}px`;
+    pop.style.top = `${Math.max(8, Math.min(point.clientY, innerHeight - pop.offsetHeight - 8))}px`;
+    pop.style.transformOrigin = "top left";
+    return pop;
+  }
   const box = anchor.getBoundingClientRect();
   const left = Math.min(Math.max(box.right - pop.offsetWidth, 8), innerWidth - pop.offsetWidth - 8);
   const below = box.bottom + 6 + pop.offsetHeight < innerHeight;
   pop.style.left = `${left}px`;
   pop.style.top = `${below ? box.bottom + 6 : Math.max(box.top - pop.offsetHeight - 6, 8)}px`;
   growFrom(pop, box, left, below);
-  watchMenu(pop, anchor);
   return pop;
 }
 
@@ -554,7 +570,7 @@ function dismissOnOutside(box, done) {
   const outside = (event) => {
     if (!box.open || [...document.querySelectorAll("dialog[open]")].at(-1) !== box) return false;
     if (box.classList.contains("picture")) {
-      return !event.target.closest("img,button,a,input,select,textarea,.picture-controls");
+      return !event.target.closest("img,button,a,input,select,textarea,.picture-controls,.pop");
     }
     if (event.target !== box) return false;
     const r = box.getBoundingClientRect();
@@ -725,7 +741,7 @@ const syncLatest = () => {
 };
 let lastScrollTop = 0;                                // where the page last put it, or the person did
 const toBottom = () => {
-  if (view.replaying) return;  // One layout after replay instead of a forced layout per message and tool.
+  if (view.replaying) return;                       // measuring every appended step forces layout of the growing log
   view.stuck = true;
   view.unseenContent = false;
   log.scrollTop = log.scrollHeight;
@@ -749,7 +765,9 @@ function add(node, where) {
   const line = parent === log ? view.working || (log.lastElementChild?.matches(".turn.live") ? log.lastElementChild
     : null) : null;
   if (line && line !== node) log.insertBefore(node, line); else parent.appendChild(node);
-  if (!view.replaying) { if (stick) toBottom(); else syncLatest(); }
+  if (!view.replaying) {
+    if (stick) toBottom(); else syncLatest();
+  }
   return node;
 }
 
@@ -1115,7 +1133,7 @@ function settle(change) {
 function foldTurn(end = view.clock, partial = false) {
   const root = view.replayRoot || log;
   const stick = nearBottom();
-  const anchor = view.replaying ? null : log.lastElementChild;
+  const anchor = view.replaying ? null : root.lastElementChild;
   const top = anchor ? anchor.getBoundingClientRect().top : 0;
   const finished = end;
   let nodes = [];
@@ -1253,15 +1271,14 @@ function sentFileList(files, remove) {
   }
   return list;
 }
+// The server supplies this text for the model when only images were sent.
+const IMAGE_ONLY_TEXT = "(see the image)";
 function userNode(ev) {
   const node = el("div", "you" + (ev.queued ? " queued" : ""));
   if (ev.queued) node.append(el("span", "tag", "Sent while the model worked"));
   const message = splitMessageFiles(ev.text);
-  if (message.files.length) {
-    node.classList.add("has-files");
-    node.append(sentFileList(message.files));
-  }
-  if (message.text) node.append(el("span", "text", message.text));
+  const hasImages = ev.pics?.length || ev.pictures?.length || ev.images;
+  if (message.files.length || hasImages) node.classList.add("has-attachments");
   if (ev.pics && ev.pics.length) {
     const pics = el("div", "pics");
     for (const url of ev.pics) { const img = el("img"); img.src = url; img.alt = "attached image"; pics.append(img); }
@@ -1280,6 +1297,10 @@ function userNode(ev) {
     node.append(pics);
   } else if (ev.images) {
     node.append(el("span", "tag", cap(plural(ev.images, "image")) + " attached"));
+  }
+  if (message.files.length) node.append(sentFileList(message.files));
+  if (message.text && !(hasImages && ev.text === IMAGE_ONLY_TEXT)) {
+    node.append(el("span", "text", message.text));
   }
   // under the message, when the pointer is over it: copy it, or rewind to before it
   const actions = el("div", "acts");
@@ -1354,12 +1375,36 @@ function viewPicture(event) {
   if (!source) return;
   let shown = [...(source.closest(".pics, #thumbs, .say")?.querySelectorAll(PICTURES) || [])];
   if (!shown.includes(source)) shown = [source];
-  showPictures(shown.map((img) => ({ url: img.currentSrc || img.src, title: img.alt })), shown.indexOf(source));
+  showPictures(shown.map((img) => ({ url: img.currentSrc || img.src, title: img.alt, path: img.dataset.path })),
+               shown.indexOf(source));
 }
 
-const showPicture = (url, title) => showPictures([{ url, title }], 0);
+async function copyPicture(img) {
+  try {
+    // Use the decoded image, not its scaled or cropped viewport. ClipboardItem accepts PNG across browsers.
+    const canvas = el("canvas");
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    canvas.getContext("2d").drawImage(img, 0, 0);
+    const png = new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+    toast("Image copied");
+  } catch { toast("Could not reach the clipboard"); }
+}
+
+async function savePicture({ url, title, path }) {
+  const name = path ? path.split(/[\\/]/).pop() : title;
+  const filename = isImagePath(name) ? name : "image";
+  // Attachments already have a download URL. Keep session tickets out of the download history.
+  if (/^(blob|data):/.test(url)) { saveURL(url, filename); return; }
+  try { saveBlob(await fetchBlob(url), filename); }
+  catch { toast("Could not save this image."); }
+}
+
+const showPicture = (url, title, path) => showPictures([{ url, title, path }], 0);
 function showPictures(pictures, at) {
   let cleanup = () => {};
+  const sid = view.session;
   return openDialog((box, done) => {
     box.setAttribute("aria-label", "Image preview");
     const header = el("div", "picture-header");
@@ -1383,9 +1428,15 @@ function showPictures(pictures, at) {
     const actual = button("picture-actual", "100%", "Actual size", () => zoom(1));
     const fit = button("picture-fit", "Fit", "Fit to window", () => { fitted = true; x = y = 0; paint(); });
     controls.append(less, percent, more, actual, fit);
+    const actions = el("div", "picture-actions");
+    const copyImage = button("icon picture-copy", "", "Copy image", () => copyPicture(img));
+    const save = button("icon picture-save", "", "Download image", () => savePicture(pictures[at]));
+    copyImage.append(icon("copy"));
+    save.append(icon("download"));
+    actions.append(copyImage, save);
     const close = button("icon picture-close", "", "Close", () => done(null));
     close.append(icon("close"));
-    header.append(heading, controls, close);
+    header.append(heading, controls, actions, close);
     const stage = el("div", "picture-stage");
     stage.title = "Scroll to zoom · Drag to pan · Double-click to fit";
     box.append(header, stage);
@@ -1407,7 +1458,7 @@ function showPictures(pictures, at) {
     const minScale = () => Math.min(.05, fitScale());
     const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
     const paint = () => {
-      for (const b of [less, more, actual, fit]) b.disabled = !loaded;
+      for (const b of [less, more, actual, fit, copyImage, save]) b.disabled = !loaded;
       if (!loaded || !alive || !stage.clientWidth || !stage.clientHeight) return;
       if (fitted) scale = fitScale();
       const width = img.naturalWidth * scale, height = img.naturalHeight * scale;
@@ -1490,8 +1541,33 @@ function showPictures(pictures, at) {
       else paint();
     };
     for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) stage.addEventListener(type, release);
+    // Browsers already offer an image menu. Electron leaves the right-click to the page.
+    if (desktop) stage.addEventListener("contextmenu", async (event) => {
+      if (!loaded || event.target !== img) return;
+      event.preventDefault();
+      const picture = img, current = pictures[at], { path } = current;
+      const rows = [
+        ["Copy image", () => copyPicture(picture), "", `${MOD}C`],
+        ["Save image as…", () => savePicture(current), "", `${MOD}S`],
+      ];
+      if (sid && path) {
+        try {
+          const info = await api(`/api/sessions/${sid}/file-info?path=${encodeURIComponent(path)}`);
+          rows.push("-");
+          if (info.can_preview) rows.push(["Open in Preview", () => fileAction(sid, path, "preview")]);
+          else if (info.can_open) rows.push(["Open with default app", () => fileAction(sid, path, "open")]);
+          rows.push([info.reveal_label, () => fileAction(sid, path, "reveal")],
+                    ["Copy path", () => copy(info.path, "file path copied")]);
+        } catch { /* The displayed pixels are still copyable if the file is gone. */ }
+      }
+      if (alive && img === picture) {
+        picture.tabIndex = -1;
+        popMenu(picture, rows, "picture-menu", event);
+      }
+    });
     const show = (next) => {
       if (next < 0 || next >= pictures.length) return;
+      if (box.querySelector(".picture-menu")) closeMenus();
       at = next;
       const { url, title } = pictures[at], held = document.activeElement;
       name.textContent = name.title = title;
@@ -1521,7 +1597,20 @@ function showPictures(pictures, at) {
       picture.src = url;
     };
     box.onkeydown = (event) => {
-      if (composing(event) || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (composing(event) || event.altKey || event.defaultPrevented) return;
+      if (event.ctrlKey || event.metaKey) {
+        const key = event.key.toLowerCase();
+        if (!event.shiftKey && (key === "c" || key === "s")) {
+          event.preventDefault(); event.stopPropagation();
+          if (box.querySelector(".picture-menu")) leaveMenu();
+          if (loaded && !event.repeat) (key === "c" ? copyImage : save).click();
+        }
+        return;
+      }
+      if (box.querySelector(".picture-menu")) {
+        if (event.key === "Escape") { event.preventDefault(); leaveMenu(); }
+        return;
+      }
       const sideways = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
       // Left and right pan a picture larger than the window; one that fits has nowhere to go but its neighbours,
       // and those stay reachable past a picture that is still loading or failed to.
@@ -1540,7 +1629,10 @@ function showPictures(pictures, at) {
     };
     const resize = new ResizeObserver(paint);
     resize.observe(stage);
-    cleanup = () => { alive = false; resize.disconnect(); pointers.clear(); };
+    cleanup = () => {
+      alive = false; resize.disconnect(); pointers.clear();
+      if (box.querySelector(".picture-menu")) closeMenus();
+    };
     show(at);
   }, "picture").finally(() => cleanup());
 }
@@ -1695,7 +1787,7 @@ function showEvent(ev) {
       }
       if (!ev.queued) {                               // the one "Try again" sends, and only the newest failure has it
         view.asked = { n: ev.n, text: ev.text };
-        if (!view.replayRoot) log.querySelectorAll(".again").forEach((b) => b.remove());
+        (view.replayRoot || log).querySelectorAll(".again").forEach((b) => b.remove());
         if (!view.replaying) setChanges(null);        // a new message: nothing has changed since it yet
       }
       view.sent.push(ev.text);
@@ -1941,7 +2033,7 @@ function showEvent(ev) {
       const text = good ? "" : ev.summary || ENDINGS[ev.status] || "The turn failed.";
       if (text) {
         const receipt = add(withLinks(el("div", "receipt " + (ev.status === "interrupted" ? "" : "err")), text));
-        if (ev.status === "error" && view.asked && !view.replayRoot) {
+        if (ev.status === "error" && view.asked) {
           const again = el("button", "link again", "Try again");
           again.type = "button";
           again.title = "Rewind the conversation to before your last message and send it again";
@@ -2012,10 +2104,12 @@ function withLinks(node, text) {
   return node;
 }
 
-function replayHistory(history, busy, continuation, partial = false) {
-  const last = history[history.length - 1];
-  const running = busy && last?.type === "tool" && !last.done;
-  view.replaying = true;
+function replay(history, busy, root, continuation, partial = false) {
+  Object.assign(view, { replayRoot: root, replaying: true, retry: null, callNodes: new Set(), text: null,
+    tool: null, group: null, editing: null, workDescription: "", paced: new Set(), userMessages: new Set(),
+    sent: [], asked: null, clock: 0 });
+  const last = history.at(-1);
+  const running = busy && last?.type === "tool" && !last.done;   // opened mid-turn: this command is still going
   let boundary;
   try {
     // A very long turn can start on an earlier page. Keep the real turn number for copy, retry and rewind.
@@ -2035,25 +2129,24 @@ function replayHistory(history, busy, continuation, partial = false) {
     // Keep the start marker until a streamed answer can be folded with the correct rewind target.
     if (!busy || view.asked !== continuation) boundary?.remove();
     view.replaying = false;
+    view.replayRoot = null;
   }
 }
 
-function earlierNodes(data, partial) {
-  // Render only the older page in a detached tree. The active turn can still own a live command or markdown.
-  const root = document.createElement("div");
-  const saved = { ...view };
-  Object.assign(view, { replayRoot: root, state: null, retry: null, sentPics: null, text: null, tool: null,
-    group: null, editing: null, callNodes: new Set(), userMessages: new Set(), sent: [], asked: null, clock: 0,
-    working: null, paced: new Set(), workDescription: "" });
+// A stream may still be writing into the last turn. Replay only the older turns offscreen, without replacing
+// live nodes, their selection, images, expanded details, or the pending reply's state.
+function olderFragment(page, partial) {
+  const fragment = document.createDocumentFragment(), live = { ...view };
   try {
-    replayHistory(data.history, false, data.continuation, partial);
-    saved.sent.unshift(...view.sent);
-    for (const key of view.userMessages) saved.userMessages.add(key);
+    view.state = view.sentPics = view.working = null;
+    replay(page.history, false, fragment, page.continuation, partial);
+    fragment.querySelectorAll(".again").forEach((b) => b.remove());
+    live.sent = view.sent.concat(live.sent);
+    for (const key of view.userMessages) live.userMessages.add(key);
   } finally {
-    Object.assign(view, saved);
-    view.replayRoot = null;
+    Object.assign(view, live);
   }
-  return [...root.children];
+  return fragment;
 }
 
 function loadOlder() {
@@ -2062,15 +2155,22 @@ function loadOlder() {
   const { button, before } = pages;
   button.disabled = true;
   button.textContent = "Loading earlier messages…";
-  pages.loading = api(at("history?before=" + encodeURIComponent(before))).then((data) => {
-    if (pages !== view.pages || !button.isConnected) return;
-    const nodes = earlierNodes(data, pages.partial);
+  const cursor = encodeURIComponent(before);
+  const path = button.cursor ? `/api/sessions/${view.session}?history=recent&before=${cursor}`
+    : at("history?before=" + cursor);
+  pages.loading = api(path).then((data) => {
+    if (pages !== view.pages || !button.isConnected) return false;
+    const fragment = olderFragment(data, pages.partial);
     let anchor = button.nextElementSibling;
     while (anchor?.hidden) anchor = anchor.nextElementSibling;  // skip the turn marker during a live reply
     const top = anchor?.getBoundingClientRect().top;
-    button.after(...nodes);
-    if (data.before) {
-      pages.before = data.before;
+    button.after(fragment);
+    if (data.older || data.before) {
+      pages.before = data.older || data.before;
+      button.cursor = data.older;
+      // A turn split over several pages still has no rendered user message. Keep its rail preview.
+      const first = data.continuation ? data.continuation.n + 1 : data.history[0]?.n;
+      button.previews = button.previews.slice(0, first);
       pages.partial = Boolean(data.continuation);
       button.textContent = "Load earlier messages";
     } else {
@@ -2079,17 +2179,20 @@ function loadOlder() {
     }
     if (anchor) log.scrollTop += anchor.getBoundingClientRect().top - top;
     lastScrollTop = log.scrollTop;
+    view.stuck = fromBottom() < 8;
     syncLatest();
     if (pages.error) {
       if (pages.error.isConnected) notice("");
       pages.error = null;
       if (!$("findbar").hidden) findMatches();
     }
+    return true;
   }).catch((error) => {
-    if (pages !== view.pages) return;
+    if (pages !== view.pages) return false;
     button.textContent = "Retry loading earlier messages";
     notice(error.message);
     pages.error = $("notice").firstElementChild;
+    return false;
   }).finally(() => {
     pages.loading = null;
     button.disabled = false;
@@ -2097,32 +2200,38 @@ function loadOlder() {
   return pages.loading;
 }
 
+// Search and rail jumps can need more than one page. Share an in-flight scroll request, even on repeated clicks.
+async function loadThrough(n, wanted = () => true) {
+  const load = sessionLoad;
+  while (load === sessionLoad && wanted()) {
+    const earlier = view.pages?.button;
+    if (!earlier || earlier.previews.length <= n) return true;
+    if (!await loadOlder()) break;
+  }
+  return false;
+}
+
 function drawHistory(history, busy = false, page = {}) {
   view.pages = null;
+  backlog.at = -1;
   clearTimeout(view.retryTimer);
-  view.retry = null;
-  view.callNodes = new Set();
-  view.text = view.tool = view.group = view.editing = null;
-  view.workDescription = "";
-  view.paced = new Set();
   view.waiting = [];
   syncOutbox();
-  view.userMessages = new Set();
-  view.sent = [];
-  view.asked = null;
-  view.clock = 0;
   setWorking(false);
-  log.replaceChildren();
-  if (!history.length && !page.before) { log.append(welcome()); toBottom(); return; }
-  replayHistory(history, busy, page.continuation);
+  const fragment = document.createDocumentFragment();
+  replay(history, busy, fragment, page.continuation);
+  log.replaceChildren(fragment);
+  if (!history.length && !page.older && !page.before) { log.append(welcome()); toBottom(); return; }
   if (busy) { ensureLive(); foldLive(); }             // opened while the model works
   if (busy) view.clock = Date.now();
-  if (page.before) {
-    const button = el("button", "older-history", "Load earlier messages");
+  if (page.older || page.before) {
+    const button = el("button", "earlier older-history", "Load earlier messages");
+    button.previews = page.previews || [];
+    button.cursor = page.older;
     button.type = "button";
     button.addEventListener("click", loadOlder);
     log.prepend(button);
-    view.pages = { button, before: page.before, partial: Boolean(page.continuation) };
+    view.pages = { button, before: page.older || page.before, partial: Boolean(page.continuation) };
   }
   toBottom();
   log.classList.add("arriving");
@@ -2239,7 +2348,7 @@ function previewIcon(name, label, action) {
 function previewFile(sid, path) {
   if (sid !== view.session) return;
   if (isImagePath(path)) {
-    void showPicture(authURL(`/api/sessions/${sid}/file?path=${encodeURIComponent(path)}`), baseName(path));
+    void showPicture(authURL(`/api/sessions/${sid}/file?path=${encodeURIComponent(path)}`), baseName(path), path);
     return;
   }
   drawerRequest++;
@@ -2271,7 +2380,8 @@ function drawFilePreview() {
     tab.panel?.remove();
     activeFile = fileTabs.filter((t) => t.sid === tab.sid).at(-1) || null;
     if (activeFile) drawFilePreview(); else closeDrawer();
-    void showPicture(authURL(`/api/sessions/${tab.sid}/file?path=${encodeURIComponent(tab.data.path)}`), tab.data.name);
+    const { path, name } = tab.data;
+    void showPicture(authURL(`/api/sessions/${tab.sid}/file?path=${encodeURIComponent(path)}`), name, path);
     return;
   }
   const focusTabs = $("drawer-tools").contains(document.activeElement);
@@ -2771,6 +2881,24 @@ function modelSource(id) {
   return prefix.split(/[-_.]/)[0] || (id.includes("/") ? id.split("/")[0] : "");
 }
 
+// Discovery replaces the list as a whole. Count once per list, never on a filtered subset of its rows.
+const multipleSources = new WeakMap();
+function hasMultipleSources(models) {
+  if (!models?.length) return false;
+  if (!multipleSources.has(models)) {
+    const sources = new Set(models.map((id) => modelSource(id).toLowerCase()).filter(Boolean));
+    multipleSources.set(models, sources.size > 1);
+  }
+  return multipleSources.get(models);
+}
+
+// Search the full origin even when a single source makes the prefix redundant on screen.
+function modelOrigin(id, connection, showPrefix = true) {
+  const prefix = showPrefix ? modelSource(id) : "";
+  return prefix && connection && prefix.toLowerCase() !== connection.toLowerCase()
+    ? `${connection} › ${prefix}` : connection || prefix;
+}
+
 // A model's brand icon before its name: Claude's spark, OpenAI's mark. The server works out which (modelicons.py,
 // from public catalogs, not a list here); names are asked for in one batch and kept for the page's life.
 const modelIcons = new Map();                         // name -> icon ("" for none), once answered
@@ -2880,6 +3008,8 @@ function drawModel() {
   const next = (view.state ? view.state.pending : view.next) || {};
   const model = next.model || from.model || "", effort = next.reasoning_effort || from.reasoning_effort;
   chip.replaceChildren(modelName(model, modelLabel(model)));
+  const source = modelOrigin(model, pickerName(), hasMultipleSources(view.models));
+  if (source) chip.append(el("span", "source raw", source));
   const offered = effortsFor(model);
   if (effort && offered.length) {
     const blocked = isMode(effort) && !offered.includes(effort);
@@ -2891,7 +3021,8 @@ function drawModel() {
     tag.title = speed.detail;
     chip.append(tag);
   }
-  chip.title = [model, !(next.model || next.reasoning_effort || next.session_speed) ? "Model and reasoning effort"
+  chip.title = [model, source, !(next.model || next.reasoning_effort || next.session_speed)
+    ? "Model and reasoning effort"
     : view.state ? "Set when the model is done, for your next message" : "For the session your message starts",
   speed?.fast ? speed.detail : "", view.state?.account || ""].filter(Boolean).join("\n");
   chip.append(icon("down"));
@@ -2927,6 +3058,7 @@ async function loadOverview(cwd, current = () => true) {
   if (req !== loadOverview.req || !current()) return data;
   noticeFinished(data);
   if (view.cwd !== data.cwd) loadCommands(data.cwd);
+  const previousName = pickerName();
   view.overview = data;
   $("window-control").hidden = !data.window_control;
   if ((view.next?.model || view.next?.session_speed) && view.next.models_scope !== data.models_scope) {
@@ -2947,7 +3079,7 @@ async function loadOverview(cwd, current = () => true) {
   if (!view.models) prefetchModels();               // so the model picker opens with its list
   try { localStorage.setItem("freehand.cwd", data.cwd); } catch { /* not kept */ }
   applyTheme(data.theme);
-  if (!view.state) drawModel();
+  if (!view.state || pickerName() !== previousName) drawModel();
   $("about").textContent = "";                        // the version is in Settings, About
   drawSessions();
   return data;
@@ -3060,7 +3192,13 @@ function sessionRow(s, meta) {
   }
   // the dot already says a conversation is working: the row keeps its time rather than repeating it in words
   row.append(name, el("span", "meta", s.archived ? `archived · ${meta}` : meta), more);
-  const open = () => { $("app").classList.remove("nav"); drawSideButtons(); guard(openSession)(s.id); };
+  const open = async () => {
+    $("app").classList.remove("nav");
+    drawSideButtons();
+    row.setAttribute("aria-busy", "true");
+    try { await guard(openSession)(s.id); }
+    finally { row.removeAttribute("aria-busy"); }
+  };
   row.addEventListener("click", open);
   // a right-click (or the keyboard's menu key) opens the row's own menu, where a desktop app has it
   row.addEventListener("contextmenu", (event) => {
@@ -3080,6 +3218,26 @@ function sessionRow(s, meta) {
     }
   });
   return row;
+}
+
+// When the rows are out of sight, working takes priority over finished but unread, as in Activity.
+function addFoldedDot(label, sessions) {
+  const working = sessions.filter((s) => s.busy).length;
+  const fresh = sessions.filter((s) => !s.busy && s.id in seen && s.updated > seen[s.id] + 1).length;
+  if (!working && !fresh) return;
+  const dot = el("span", "dot " + (working ? "working" : "unread"));
+  if (working) dot.style.animationDelay = `-${(Date.now() % 5200) / 1000}s`;
+  dot.title = working ? `${plural(working, "conversation")} working`
+    : `${plural(fresh, "conversation")} finished since you last looked`;
+  dot.setAttribute("role", "img");
+  dot.setAttribute("aria-label", dot.title);
+  label.after(dot);
+}
+
+function drawConversationDot() {
+  const label = $("conversations-heading");
+  label.parentElement.querySelector(".dot")?.remove();
+  if (view.sectionsFolded.has("conversations")) addFoldedDot(label, view.overview?.no_project?.sessions || []);
 }
 
 function projectHead(p, open) {
@@ -3109,21 +3267,7 @@ function projectHead(p, open) {
   const mark = icon(open ? "folderOpen" : "folder");
   mark.classList.add("fold-mark");
   head.append(mark, el("span", "name", p.name), tools);
-  // folded, a project still says that a conversation in it is working, or has finished since it was looked at:
-  // its rows, which say so, are out of sight
-  if (!open) {
-    const working = p.sessions.filter((s) => s.busy).length;
-    const fresh = p.sessions.filter((s) => !s.busy && s.id in seen && s.updated > seen[s.id] + 1).length;
-    if (working || fresh) {
-      const dot = el("span", "dot " + (working ? "working" : "unread"));
-      if (working) dot.style.animationDelay = `-${(Date.now() % 5200) / 1000}s`;
-      dot.title = working ? `${plural(working, "conversation")} working`
-        : `${plural(fresh, "conversation")} finished since you last looked`;
-      dot.setAttribute("role", "img");
-      dot.setAttribute("aria-label", dot.title);
-      head.querySelector(".name").after(dot);
-    }
-  }
+  if (!open) addFoldedDot(head.querySelector(".name"), p.sessions);
   const fold = () => {
     if (open) view.folded.add(p.path); else view.folded.delete(p.path);
     keep("folded", [...view.folded]);
@@ -3226,6 +3370,7 @@ function drawSessionLists() {
   }
   for (const s of orderSessions(pinned)) pinnedList.append(sessionRow(s, s.project));
   if (!none) appendSessions(conversations, loose);
+  drawConversationDot();
   for (const p of projects) {
     const open = !view.folded.has(p.path);
     const box = el("section", "proj" + (open ? " open" : "") + (p.path === view.cwd ? " here" : ""));
@@ -3290,6 +3435,7 @@ function setupSection(id) {
     head.setAttribute("aria-expanded", String(!on));
     if (on) view.sectionsFolded.add(id); else view.sectionsFolded.delete(id);
     keep("sectionsFolded", [...view.sectionsFolded]);
+    if (id === "conversations") drawConversationDot();
   };
   const act = () => {
     const where = stuck(id);
@@ -3573,7 +3719,10 @@ function stopListening() {
 const drafts = (() => { try { return JSON.parse(localStorage.getItem("freehand.drafts") || "{}"); } catch { return {}; } })();
 const draftImages = recall("freehand.draftImages", {}), draftFiles = recall("freehand.draftFiles", {});
 for (const images of Object.values(draftImages)) {
-  for (const image of images) image.url = `data:image/${/\.png$/i.test(image.name) ? "png" : "jpeg"};base64,${image.data}`;
+  for (const image of images) {
+    const mime = image.mime || (/\.png$/i.test(image.name) ? "image/png" : "image/jpeg");
+    image.url = `data:${mime};base64,${image.data}`;
+  }
 }
 const draftKey = () => view.session || `new:${view.cwd || ""}`;
 let draftTimer = 0;
@@ -3671,7 +3820,7 @@ async function openSession(id, carry = false) {
   const current = () => load === sessionLoad;
   let data;
   try {
-    data = await api(`/api/sessions/${id}`, undefined, true);
+    data = await api(`/api/sessions/${id}?history=recent`);
   } catch (err) {
     if (!current()) return false;
     window.freehandSuggestions?.resume();
@@ -3831,7 +3980,7 @@ const input = $("input");
 // the session, so in any browser), then what this browser sent in other sessions. Past the newest, ↓ brings back
 // what you were typing.
 const SENT_KEY = "freehand.sent";
-const backlog = { at: -1, list: [], draft: "" };
+let backlog = { at: -1 };
 function sentElsewhere() {
   try {
     const all = JSON.parse(localStorage.getItem(SENT_KEY) || "[]");
@@ -3853,16 +4002,44 @@ function backlogStep(older) {
   if (older && backlog.at < 0 && before) return false;
   if (older ? before.includes("\n") : backlog.at < 0 || after.includes("\n")) return false;
   if (backlog.at < 0) {
-    backlog.list = [...new Set([...view.sent.slice().reverse(), ...sentElsewhere().reverse()])];
-    backlog.draft = input.value;
+    backlog = { at: -1, draft: input.value, cursor: log.querySelector(".earlier")?.cursor, list: [] };
+    appendSent(backlog, view.sent);
   }
   const next = backlog.at + (older ? 1 : -1);
-  if (next >= backlog.list.length) return false;
+  if (next >= backlog.list.length && !backlog.cursor) return false;
   backlog.at = next;
-  setInput(next < 0 ? backlog.draft : backlog.list[next]);
-  grow();
-  backlog.at = next;
+  if (next < backlog.list.length) showBacklog();
+  else if (!backlog.loading) void olderInputs(backlog);
   return true;
+}
+function appendSent(browse, sent) {
+  const fallback = browse.cursor ? [] : sentElsewhere().reverse();
+  browse.list = [...new Set([...browse.list, ...sent.slice().reverse(), ...fallback])];
+}
+function showBacklog() {
+  setInput(backlog.at < 0 ? backlog.draft : backlog.list[backlog.at]);
+  grow();
+}
+async function olderInputs(browse) {
+  // Repeated arrows move the requested position while one fetch is pending. A new draft or session wins.
+  const load = sessionLoad;
+  const current = () => load === sessionLoad && backlog === browse && browse.at >= browse.list.length;
+  browse.loading = true;
+  try {
+    while (browse.cursor && current()) {
+      const page = await api(`/api/sessions/${view.session}?history=sent&before=${encodeURIComponent(browse.cursor)}`);
+      if (!current()) return;
+      if (document.activeElement !== input) { browse.at = -1; return; }
+      browse.cursor = page.older;
+      appendSent(browse, page.sent);
+    }
+    browse.at = Math.min(browse.at, browse.list.length - 1);
+    showBacklog();
+  } catch (err) {
+    if (current()) { browse.at = browse.list.length - 1; toast(err.message); }
+  } finally {
+    browse.loading = false;
+  }
 }
 // What the page puts in the input, through the editing commands, so Cmd+Z takes it back.
 function setInput(text, caret = text.length) {
@@ -3884,6 +4061,11 @@ function grow() {
   keepDraft();
 }
 
+function revealLastLine() {
+  // Leave the bottom padding visible too, but never pull a mid-draft edit to the end.
+  if (input.selectionStart === input.value.length) input.scrollTop = input.scrollHeight;
+}
+
 // Shift+Enter inside a list: the next line starts with the next marker ("1. " -> "2. ", "- " -> "- "), and on an
 // item left empty it ends the list instead, as text editors do. Returns null outside a list.
 function continueList(text, at) {
@@ -3892,11 +4074,11 @@ function continueList(text, at) {
   const m = /^(\s*)(?:(\d{1,3})([.)])|([-*•]))( +)/.exec(text.slice(start, end));
   if (!m || at < start + m[0].length) return null;
   if (!text.slice(start + m[0].length, end).trim()) {
-    return { text: text.slice(0, start) + text.slice(start + m[0].length), at: start };
+    return { start, end: start + m[0].length, text: "" };
   }
   const marker = m[2] !== undefined ? `${Number(m[2]) + 1}${m[3]}` : m[4];
   const insert = `\n${m[1]}${marker}${m[5]}`;
-  return { text: text.slice(0, at) + insert + text.slice(at), at: at + insert.length };
+  return { start: at, end: at, text: insert };
 }
 
 function drawThumbs() {
@@ -3924,7 +4106,9 @@ function drawThumbs() {
     const figure = el("figure", "image-thumb");
     const preview = el("button", "image-preview");
     preview.type = "button";
-    preview.title = image.name + (image.size ? " · " + fileSize(image.size) : "");
+    const size = image.originalSize > image.size ? `${fileSize(image.originalSize)} → ${fileSize(image.size)}`
+      : image.size ? fileSize(image.size) : "";
+    preview.title = image.name + (size ? " · " + size : "");
     preview.setAttribute("aria-haspopup", "dialog");
     const img = el("img");
     img.src = image.url;
@@ -4024,6 +4208,60 @@ function insertPaths(paths) {
 const attachmentReads = [];
 const pendingAttachments = () => attachmentReads.filter((r) => r.key === draftKey() && !r.error);
 const fileSize = (n) => n < 1000 ? `${n} B` : n < 1e6 ? `${(n / 1000).toFixed(1)} KB` : `${(n / 1e6).toFixed(1)} MB`;
+// Keep the wire payload small even when several Retina screenshots are dropped together. Decode
+// large originals one at a time; the preview, draft and message all use the same prepared bytes.
+let imageWork = Promise.resolve();
+async function fitImage(file, budget) {
+  const url = file.url || URL.createObjectURL(file), image = new Image(), canvas = document.createElement("canvas");
+  try {
+    await new Promise((resolve, reject) => {
+      image.onload = resolve;
+      image.onerror = () => reject(new Error("Could not read this image"));
+      image.src = url;
+    });
+    const w = image.naturalWidth, h = image.naturalHeight;
+    if (w * h > 40e6) throw new Error("Too many pixels · limit 40 MP");
+    const mime = (file.type || file.mime) === "image/jpeg" ? "image/jpeg" : "image/png";
+    let scale = Math.min(1, 4096 / Math.max(w, h));
+    for (let i = 0; i < 8; i++) {
+      canvas.width = Math.max(1, Math.round(w * scale));
+      canvas.height = Math.max(1, Math.round(h * scale));
+      const ctx = canvas.getContext("2d");
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+      const copy = await new Promise(resolve => canvas.toBlob(resolve, mime, 0.9));
+      if (!copy) throw new Error("Could not resize this image");
+      if (copy.size <= budget) return copy;
+      scale *= Math.min(0.9, Math.sqrt(budget / copy.size) * 0.96);
+    }
+    throw new Error("Too large after resizing");
+  } finally {
+    canvas.width = canvas.height = 0;
+    if (!file.url) URL.revokeObjectURL(url);
+  }
+}
+
+const imageBudget = () => view.state?.image_max_bytes || view.overview?.image_max_bytes || 4e6;
+function readImage(file, read, budget = imageBudget()) {
+  // Queue the entire read so a small attachment cannot overtake a screenshot being resized.
+  const task = imageWork.then(() => read.cancelled ? null : imageCopy(file, read, budget));
+  imageWork = task.then(() => {}, () => {});
+  return task;
+}
+
+async function imageCopy(file, read, budget) {
+  const blob = file.size > budget ? await fitImage(file, budget) : file;
+  if (read.cancelled) return;
+  const data = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1]);
+    reader.onerror = () => reject(new Error("Could not read this image"));
+    reader.readAsDataURL(blob);
+  });
+  if (!read.cancelled) return { name: read.name, size: blob.size, originalSize: file.originalSize || file.size,
+                                mime: blob.type, data, url: URL.createObjectURL(blob) };
+}
+
 function attach(files, asPaths = false) {
   const paths = [], key = draftKey(), texts = view.files, images = view.images;
   // Hold the original draft's arrays, not view: a slow file read must never land in another conversation.
@@ -4059,23 +4297,18 @@ function attach(files, asPaths = false) {
     }
     const read = { key, name: file.name || "image", image };
     attachmentReads.push(read);
-    const limit = image ? 4e6 : TEXT_MAX;
+    const limit = image ? (view.overview?.image_input_max || 20e6) : TEXT_MAX;
     if (file.size > limit) { read.error = `Too large · limit ${fileSize(limit)}`; continue; }
     if (image && images.length + pendingAttachments().filter((r) => r.image).length > 8) {
       read.error = "Eight images at most";
       continue;
     }
-    const promise = text ? file.text() : new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result));
-      reader.onerror = () => reject(new Error("Could not read this image"));
-      reader.readAsDataURL(file);
-    });
+    const promise = text ? file.text() : readImage(file, read);
     promise.then((data) => {
       if (read.cancelled) return;
       if (text && data.includes("\u0000")) throw new Error("Not a text file");
       if (text) texts.push({ name: file.name, size: file.size, text: data });
-      else images.push({ name: read.name, size: file.size, data: data.split(",")[1], url: URL.createObjectURL(file) });
+      else images.push(data);
       draftFiles[key] = texts;
       draftImages[key] = images;
       attachmentReads.splice(attachmentReads.indexOf(read), 1);
@@ -4271,6 +4504,25 @@ async function send(mode = "steer") {
       + "Wait for running tasks to finish, then restart the local service; reloading the window is not enough.");
     return;
   }
+  // A model switch or restored draft may have a tighter budget than the initial attachment.
+  const budget = imageBudget(), draft = view.images;
+  if (draft.some(image => image.size > budget)) {
+    view.sending = true;
+    try {
+      for (const [i, image] of draft.entries()) {
+        if (!(image.size > budget)) continue;
+        const copy = await readImage(image, image, budget);
+        if (draft !== view.images || draft[i] !== image) { URL.revokeObjectURL(copy.url); return; }
+        if (image.url.startsWith("blob:")) URL.revokeObjectURL(image.url);
+        draft[i] = copy;
+        drawThumbs();
+      }
+    } catch (error) { notice(error.message); return; }
+    finally { view.sending = false; }
+    if (input.value.trim() !== text || imageBudget() !== budget || attachmentReads.some(r => r.key === draftKey())) {
+      return;
+    }
+  }
   view.sending = true;
   view.sentAt = Date.now();
   const images = view.images, files = view.files;
@@ -4293,7 +4545,7 @@ async function send(mode = "steer") {
       // New services publish the authoritative queue over SSE, including to other tabs. Never add a
       // receipt from a late HTTP acknowledgement: the model may already have consumed that message.
       if (!Array.isArray(view.state?.queued_messages)) {
-        const entry = { text: body.text || "(see the image)", mode, images };
+        const entry = { text: body.text || IMAGE_ONLY_TEXT, mode, images };
         view.waiting.push(waitingNode(entry));
         syncOutbox();
       }
@@ -4545,6 +4797,7 @@ function prefetchModels() {
       view.fastModels = got.speed?.models;
       drawModel();
       view.modelsError = null;
+      drawModel();                                  // the chip can now tell whether its prefix distinguishes a source
     })
     .catch((err) => { if (current() && !view.models) view.modelsError = err.message; })
     .finally(() => { if (view.modelsLoading === loading) view.modelsLoading = null; });
@@ -4627,6 +4880,8 @@ const applySpeed = guard(async (arg, current, previous) => {
 const MODEL_LISTS = { recent: ["freehand.recentByConnection", "freehand.recentModels"],
                       favorites: ["freehand.favoritesByConnection", "freehand.favoriteModels"] };
 const pickerConnection = () => (view.state ? view.state.connection : view.overview?.connection) || "current";
+const pickerName = () => view.overview?.connection_names?.[pickerConnection()]
+  || (view.state || view.overview)?.service || "";
 const modelLists = (kind) => {
   const all = recall(MODEL_LISTS[kind][0], {});
   return all && typeof all === "object" && !Array.isArray(all) ? all : {};
@@ -4720,8 +4975,8 @@ function pickModelAndEffort() {
   pop.setAttribute("aria-label", "Model and reasoning effort");
   const search = el("input");
   search.type = "search";
-  search.placeholder = "Search models";
-  search.setAttribute("aria-label", "Search models");
+  search.placeholder = "Search models, connections or sources";
+  search.setAttribute("aria-label", search.placeholder);
   search.autocomplete = "off";
   // a combobox whose options are the rows below: arrowing through them is announced and Enter on a group row
   // switches the default connection, so the active row is named for assistive technology.
@@ -4737,7 +4992,7 @@ function pickModelAndEffort() {
   groups.id = "model-groups";
   let shown = [], at = -1, lastQuery = null, seq = 0;
   let groupOrder = [];                                // the other saved connections, in the overview's order
-  let mainName = "";                                  // the default connection's name, once groups are shown
+  let mainName = pickerName();
   const groupData = new Map();                        // connection id -> what its group shows, once it answered
   // a star on each model, as bookmarks have it: on the row under the pointer, and kept in sight once starred.
   // From the keyboard, Mod-D stars the highlighted one.
@@ -4783,8 +5038,13 @@ function pickModelAndEffort() {
     if (connection) button.dataset.connection = connection.id;
     button.append(listed ? modelName(name, modelLabel(name)) : el("span", "name", `Use “${name}”`));
     if (current) button.append(icon("check"));        // by the name, so the sources stay in one column
-    const source = listed ? modelSource(name) : "";
-    if (source) button.append(el("span", "source", source));
+    const models = connection ? groupData.get(connection.id).models : view.models;
+    const source = listed ? modelOrigin(name, connection?.name || mainName, hasMultipleSources(models)) : "";
+    if (source) {
+      const label = el("span", "source raw", source);
+      label.title = source;
+      button.append(label);
+    }
     button.title = name;
     if (listed) {                                     // a name only typed is not one to keep
       const starred = starredOn(connection).has(name);
@@ -4812,7 +5072,8 @@ function pickModelAndEffort() {
     // query, otherwise the default connection's current model.
     const queryChanged = lastQuery !== q;
     const prev = !queryChanged && at >= 0 && at < shown.length ? shown[at] : null;
-    const matches = (name) => `${name} ${modelLabel(name)}`.toLowerCase().includes(q);
+    const matches = (name, service) => !q || `${name} ${modelLabel(name)}`.toLowerCase().includes(q)
+      || modelOrigin(name, service).toLowerCase().includes(q);
     list.replaceChildren();
     const available = new Set(view.models || []);
     // Where discovery is unavailable, the configured model and explicitly typed names still work, not global history.
@@ -4822,15 +5083,24 @@ function pickModelAndEffort() {
     // With other connections' groups below, this list is one more group: named for its connection and ordered
     // like the others, as Favorites/Recent/All models headings would read as every connection's.
     const grouped = groupOrder.length > 0;
-    if (grouped) {
+    shown = ordered(null, available).filter((name) => matches(name, mainName))
+      .map((name) => ({ name, connection: null }));
+    // Searching another connection or prefix should highlight its models, not offer the source as a custom ID.
+    if (typed && !shown.length) {
+      const sourceMatch = groupOrder.some(({ id, name }) => {
+        const data = groupData.get(id);
+        if (name.toLowerCase().includes(q)) return true;
+        const models = data.models?.length ? data.models : data.current ? [data.current] : [];
+        return models.some((model) => modelOrigin(model, name).toLowerCase().includes(q));
+      });
+      if (!sourceMatch) shown.push({ name: typed, connection: null });
+    }
+    if (grouped && (shown.length || !q)) {
       const heading = el("h3", "model-heading");
       heading.append(mainName, " · ", el("span", "", "Default"));
       list.append(heading);
     }
     if (!view.models) list.append(el("p", "empty", view.modelsError || "Loading models…"));
-    shown = ordered(null, available).filter(matches).map((name) => ({ name, connection: null }));
-    if (typed && !shown.length) shown.push({ name: typed, connection: null });
-    // A deliberate custom ID, never an advertised service model, still applies to the default connection.
     let section = "";
     shown.forEach((row, i) => {
       const name = row.name, listed = available.has(name);
@@ -4862,7 +5132,7 @@ function pickModelAndEffort() {
       } else {
         const listed = new Set(data.models);
         if (!listed.size && data.current) listed.add(data.current);
-        group.append(...ordered(connection, listed).filter(matches).map((name) => {
+        group.append(...ordered(connection, listed).filter((name) => matches(name, connection.name)).map((name) => {
           const index = shown.length;
           shown.push({ name, connection });
           return modelRow(name, listed.has(name), connection, index);
@@ -4897,7 +5167,7 @@ function pickModelAndEffort() {
     lastQuery = q;
     mark();
   };
-  search.addEventListener("input", draw);
+  search.addEventListener("input", () => { draw(); place(); });
   search.addEventListener("keydown", (event) => {
     if (event.isComposing) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -4997,12 +5267,16 @@ function pickModelAndEffort() {
       // load and answers only fill the reserved space.
       const fixed = pop.offsetHeight - list.offsetHeight - groups.offsetHeight;
       const budget = room - fixed;
-      groups.style.height = `${Math.max(0, Math.min(220, budget - 120))}px`;
+      groups.style.maxHeight = `${Math.max(0, Math.min(220, budget - 120))}px`;
+      // Once discovery has settled a filter need not leave a blank pane below its matches.
+      const filtering = search.value.trim() && groupOrder.every(({ id }) => groupData.get(id).state !== "loading");
+      groups.style.height = filtering ? "auto" : groups.style.maxHeight;
       list.style.maxHeight = `${Math.max(120, Math.min(340, budget - groups.offsetHeight))}px`;
     } else {
       list.style.maxHeight = `${Math.max(120, Math.min(340, room - (pop.offsetHeight - list.offsetHeight)))}px`;
     }
-    const below = box.bottom + 6 + pop.offsetHeight < innerHeight;
+    // A shorter result list should not jump across the composer while typing.
+    const below = innerHeight - box.bottom > box.top && box.bottom + 6 + pop.offsetHeight < innerHeight;
     const left = Math.min(Math.max(box.right - pop.offsetWidth, 8), innerWidth - pop.offsetWidth - 8);
     pop.style.left = `${left}px`;
     pop.style.top = `${below ? box.bottom + 6 : Math.max(box.top - pop.offsetHeight - 6, 8)}px`;
@@ -5044,7 +5318,7 @@ function pickModelAndEffort() {
       // "current" profile included); only the active one is already the default list above.
       const others = (overview.items || []).filter((item) => item.id !== overview.active);
       if (!others.length) return;                     // one connection: the panel is exactly as before
-      mainName = (overview.items || []).find((item) => item.id === overview.active)?.name || "";
+      mainName = (overview.items || []).find((item) => item.id === overview.active)?.name || mainName;
       groupOrder = others;
       others.forEach((connection) => {
         // Without credentials its list cannot be fetched — except an OpenAI-compatible service, which lists
@@ -6175,11 +6449,12 @@ if (desktop) document.documentElement.classList.add("desktop", desktop.platform 
 const composing = (event) => Boolean(event.isComposing || event.keyCode === 229);
 
 $("composer").addEventListener("submit", (event) => { event.preventDefault(); send(); });
-input.addEventListener("input", () => {
+input.addEventListener("input", (event) => {
   if (view.settingInput) return;
   window.freehandSuggestions?.editing();
   backlog.at = -1;
   grow();
+  if (event.inputType === "insertLineBreak") revealLastLine();
   suggest();
 });
 input.addEventListener("keydown", (event) => {
@@ -6214,11 +6489,13 @@ input.addEventListener("keydown", (event) => {
     const next = continueList(input.value, input.selectionStart);
     if (!next) return;
     event.preventDefault();
-    // Through the editing command, so Cmd+Z takes the marker back; setRangeText where that is not available.
-    input.setSelectionRange(0, input.value.length);
-    if (!document.execCommand("insertText", false, next.text)) input.setRangeText(next.text, 0, input.value.length);
-    input.setSelectionRange(next.at, next.at);
-    grow();
+    // Replacing the whole draft resets its scroll position. Edit just the marker, keeping native undo.
+    input.setSelectionRange(next.start, next.end);
+    if (!document.execCommand(next.text ? "insertText" : "delete", false, next.text)) {
+      input.setRangeText(next.text, next.start, next.end, "end");
+      grow();
+    }
+    revealLastLine();
   }
 });
 input.addEventListener("paste", (event) => {
@@ -6375,7 +6652,7 @@ log.addEventListener("wheel", (event) => {
       && !event.target.closest(".turn .body")) loadOlder();
 }, { passive: true });
 initPanelResize();
-conversationTimeline(log, () => { view.stuck = false; syncLatest(); });
+conversationTimeline(log, () => { view.stuck = false; syncLatest(); }, loadThrough);
 for (const node of [log, $("drawer-body")]) node.addEventListener("click", (event) => {
   const button = event.target.closest("[data-copy], [data-wrap]");
   if (!button) return;
@@ -6536,11 +6813,18 @@ document.addEventListener("keydown", (event) => {
 // ---- find in the conversation -------------------------------------------------------------------------------------
 // The desktop app has no find of its own; the browser's does not open folded work. Matches are marked with the CSS
 // highlight API, so the page itself is not changed, and a match in folded work opens its fold.
-const finder = { ranges: [], at: -1 };
-function findMatches(scan = true) {
-  clearTimeout(finder.timer);
-  const q = $("findtext").value.toLowerCase();
+const finder = { ranges: [], at: -1, request: 0 };
+async function findMatches() {
+  const q = $("findtext").value.toLowerCase(), request = ++finder.request;
   finder.ranges = [];
+  let complete = true;
+  if (q && view.pages) {
+    $("findcount").textContent = "Searching…";
+    const pages = view.pages, load = sessionLoad;
+    const wanted = () => request === finder.request && !$("findbar").hidden && $("findtext").value.toLowerCase() === q;
+    complete = await loadThrough(-1, wanted);
+    if (!wanted() || sessionLoad !== load || (view.pages && view.pages !== pages)) return;
+  }
   if (q) {
     const walk = document.createTreeWalker(log, NodeFilter.SHOW_TEXT);
     for (let node = walk.nextNode(); node; node = walk.nextNode()) {
@@ -6556,22 +6840,7 @@ function findMatches(scan = true) {
   }
   finder.at = finder.ranges.length ? Math.min(Math.max(finder.at, 0), finder.ranges.length - 1) : -1;
   showMatch();
-  if (scan && q && view.pages && !$("findbar").hidden) {
-    const pages = view.pages, load = sessionLoad;
-    $("findcount").textContent = "Searching…";
-    finder.timer = setTimeout(async () => {
-      const current = () => load === sessionLoad && !$("findbar").hidden && $("findtext").value.toLowerCase() === q;
-      while (current() && pages === view.pages) {
-        const before = pages.before;
-        await loadOlder();
-        if (pages.before === before) break;  // last page, or a failure that needs a manual retry
-      }
-      if (current() && (!view.pages || view.pages === pages)) {
-        findMatches(false);
-        if (view.pages) $("findcount").textContent += " (loaded only)";
-      }
-    }, 180);
-  }
+  if (!complete) $("findcount").textContent += " (loaded only)";
 }
 function showMatch() {
   const marks = window.CSS && CSS.highlights;
@@ -6615,7 +6884,6 @@ function openFind() {
   findMatches();
 }
 function closeFind() {
-  clearTimeout(finder.timer);
   $("findbar").hidden = true;
   finder.ranges = [];
   if (window.CSS && CSS.highlights) { CSS.highlights.delete("find"); CSS.highlights.delete("find-here"); }
@@ -6634,7 +6902,10 @@ document.addEventListener("keydown", (event) => {
   const mod = event.metaKey || event.ctrlKey;
   if (!mod || event.altKey) return;
   const key = event.key.toLowerCase();
-  if (key === "f" && !event.shiftKey && desktop) { event.preventDefault(); openFind(); }   // a browser has its own
+  if (key === "f" && !event.shiftKey && (desktop || !$("findbar").hidden || log.querySelector(".earlier"))) {
+    event.preventDefault();
+    openFind();  // native browser search cannot see unloaded turns
+  }
   else if (key === "g" && !$("findbar").hidden) { event.preventDefault(); stepMatch(event.shiftKey ? -1 : 1); }
 });
 

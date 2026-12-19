@@ -97,7 +97,7 @@ def timeline(d: Path, page: Page | None = None) -> Iterator[dict[str, Any]]:
             out.append(e)
             continue
         starts = [i for i, x in enumerate(out) if x["kind"] == "user" and not x.get("queued")]
-        n = int(e.get("users") or 0)
+        n = max(0, int(e.get("users") or 0) - (page.first if page else 0))
         del out[starts[n] if n < len(starts) else len(out):]
     yield from out
 

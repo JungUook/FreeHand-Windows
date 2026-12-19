@@ -56,7 +56,7 @@ def test_search_can_fail_and_a_late_page_cannot_overwrite_another_session(client
     page.navigate(server.address(client.httpd, client.hub))
     page.wait_for("Boolean(view.overview)")
     assert page.eval(f"openSession('{sid}')")
-    hold_requests(page, "path.includes('/history?before=')")
+    hold_requests(page, "path.includes('history=recent&before=')")
     page.eval("openFind(); $('findtext').value='answer 0'; $('findtext').dispatchEvent(new Event('input'))")
     page.wait_for("held.length === 1")
     page.eval("held[0].reject(new Error('offline'))")

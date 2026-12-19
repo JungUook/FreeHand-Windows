@@ -13,9 +13,9 @@ import time
 from typing import Any, Callable
 
 try:
-    from . import auth, filelock, shellenv
+    from . import auth, filelock, pylaunch, shellenv
 except ImportError:
-    import auth, filelock, shellenv
+    import auth, filelock, pylaunch, shellenv
 
 IDLE_SECONDS = 60
 INSTALL = 'Install Copilot support with Python 3.11+: uv tool install --python 3.12 "freehand-ai[copilot]".'
@@ -91,14 +91,15 @@ class Bridge:
         self.identity = identity
         if not available():
             raise CopilotError(INSTALL)
-        env = dict(os.environ)
+        env = pylaunch.child_env()
+        env["PYTHONUNBUFFERED"] = "1"
         # A Copilot connection must not silently become BYOK or a private HTTP proxy through ambient settings.
         for key in list(env):
             if key.startswith("COPILOT_PROVIDER") or key in ("GITHUB_COPILOT_API_TOKEN", "COPILOT_API_URL"):
                 env.pop(key)
         python = env.get("FREEHAND_COPILOT_PYTHON") or sys.executable
         bundled = os.name == "nt" and getattr(sys, "frozen", False) and not env.get("FREEHAND_COPILOT_PYTHON")
-        argv = [python, "__copilot__"] if bundled else [python, "-u", "-m", "freehand.copilot_bridge"]
+        argv = [python, "__copilot__"] if bundled else pylaunch.module_command("freehand.copilot_bridge", python=python)
         try:
             proc = shellenv.launch(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                    text=True, encoding="utf-8", env=env)

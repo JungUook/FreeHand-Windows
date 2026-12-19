@@ -40,10 +40,10 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-from freehand import (__version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
-                      usercommands)
+from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, session,
+                      style, tui, usercommands)
 from freehand.runtime import auth, providers, shellenv
-from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
+from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.terminal_theme import TerminalTheme
 
@@ -1505,12 +1505,10 @@ class Interactive:
             snap.wait()
 
     def add_image(self, data: bytes, label: str) -> str:
-        limit = int(self.agent.cfg.get("image_max_bytes") or 4_000_000)
-        if not image_mime(data):
-            self.flash(f"{label} is not a png, jpeg, gif or webp image")
-            return ""
-        if len(data) > limit:
-            self.flash(f"{label} is {size_text(len(data))}, above the {size_text(limit)} limit")
+        try:
+            data = attachments.prepare(data, attachments.budget(self.agent.cfg))
+        except ValueError as exc:
+            self.flash(f"{label} was not attached ({exc})")
             return ""
         n = len(self.images) + 1
         self.images[n] = (label, data)
@@ -1540,7 +1538,7 @@ class Interactive:
     def on_paste(self, data: str) -> str:
         path = inputs.image_path(data, self.cwd)
         if path:
-            token = self.add_image(path.read_bytes(), path.name)
+            token = self.add_image(attachments.read(path), path.name)
             if token:
                 self.image_paths[len(self.images)] = str(path)
                 return token + " "
@@ -1770,14 +1768,24 @@ class Interactive:
         text = self.expand_pastes(text)
         images: list[tuple[str, bytes]] = []
         labels: list[str] = []
+        budget = attachments.budget(self.agent.cfg)
+        problems: list[str] = []
         for n in dict.fromkeys(int(x) for x in re.findall(r"\[Image #(\d+)\]", text)):
             if n in self.images:
+                if len(images) >= attachments.IMAGES_MAX:
+                    problems.append(f"Only {attachments.IMAGES_MAX} images can be attached per message.")
+                    return text, images, labels, problems
                 label, data = self.images[n]
+                try:
+                    data = attachments.prepare(data, budget)  # the model may have changed since paste
+                except ValueError as exc:
+                    problems.append(f"{label} was not attached ({exc})")
+                    continue
                 images.append((label, data))
                 labels.append(f"[Image #{n}] {label} · {size_text(len(data))}")
-        found, problems = inputs.find_images(text, self.cwd, int(self.agent.cfg.get("image_max_bytes") or 4_000_000))
-        for path, _ in found:
-            data = path.read_bytes()
+        found, notes = inputs.find_images(text, self.cwd, budget, remaining=attachments.IMAGES_MAX - len(images))
+        problems.extend(notes)
+        for path, data in found:
             images.append((path.name, data))
             labels.append(f"{short_path(path)} · {size_text(len(data))}")
         return text, images, labels, problems
@@ -3229,7 +3237,7 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
         return [m["slug"] for m in result["models"]]
     gw = cfg.get("gateway")
     if gw:                                           # every model the gateway serves, whichever API it takes
-        return [m["slug"] for m in auth.list_models(providers.api_key(str(gw.get("api_key_env") or "")),
+        return [m["slug"] for m in auth.list_models(providers.request_key(str(gw.get("api_key_env") or "")),
                                                     str(gw["api_base"]))]
     if cfg.get("auth") == "google":                  # Vertex AI lists no models for its Chat or Claude routes
         raise connections.DiscoveryGuidance(auth.google_problem() or "Vertex AI does not list its models here; enter "
@@ -3241,7 +3249,7 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
         token = auth.Store().access_token()
         models = session.refresh_models(token, cfg["api_base"], timeout=5)
         return [m["slug"] for m in models if m.get("visibility", "list") == "list" and m.get("slug")]
-    key = None if cfg.get("auth") == "none" else providers.api_key(str(cfg.get("api_key_env") or ""))
+    key = None if cfg.get("auth") == "none" else providers.request_key(str(cfg.get("api_key_env") or ""))
     if provider == "anthropic":
         if not key:
             raise connections.DiscoveryGuidance("No Anthropic API key: `freehand login anthropic` saves one "
@@ -3429,7 +3437,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             trusted = agent.cfg.get("project_instructions", True) is not False
             message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS) or message
             # leaves the session idle, for the next message
-            status, summary = agent.submit(message, on_cancel=stopped)
+            status, summary = agent.submit(message, on_cancel=stopped, interactive=False)
             rc = 1 if status in ("error", "stopped_usage_limit") else 0
     except KeyboardInterrupt:
         if not tidied:

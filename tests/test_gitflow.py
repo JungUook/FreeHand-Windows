@@ -192,3 +192,27 @@ def test_an_unreadable_checkpoint_is_explained_not_dumped(client, monkeypatch):
     status, data = client.request(f"/api/sessions/{sid}/changes")
     assert status == 409 and "ControlError" not in data["error"] and "Git panel" in data["error"]
     assert "bad object" in data["detail"]
+
+
+def test_push_rejects_leading_dash_branch_name(client):
+    from freehand.workbench import WorkbenchError
+    cwd = client.hub.cwd
+    repo(cwd)
+    # A component ending in a dot cannot be created in a loose Windows ref.
+    evil = cwd / "scripts" / "evil.sh"
+    evil.parent.mkdir()
+    evil.write_bytes(b"#!/bin/sh\ntouch PWNED_BY_GITFLOW_PUSH\n")
+    evil.chmod(0o755)
+    ref = "refs/heads/--receive-pack=scripts/evil.sh"
+    git(cwd, "update-ref", ref, "HEAD")
+    git(cwd, "symbolic-ref", "HEAD", ref)
+    git(cwd, "remote", "add", "origin", ".")
+
+    with pytest.raises(WorkbenchError, match="Invalid branch name"):
+        gitflow.push(cwd)
+    assert not (cwd / "PWNED_BY_GITFLOW_PUSH").exists()
+
+    sid = create(client)
+    status, data = post(client, "git", sid, action="push", upstream="origin", confirm=True)
+    assert status == 400 and "Invalid branch name" in data["error"]
+    assert not (cwd / "PWNED_BY_GITFLOW_PUSH").exists()

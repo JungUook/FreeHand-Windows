@@ -18,8 +18,8 @@ from typing import Any, Iterator
 
 from freehand.runtime import filelock as fcntl
 
-from freehand import modelmetadata
-from freehand.runtime import auth, providers, shellenv
+from freehand import modelmetadata, safepath
+from freehand.runtime import auth, imagefiles, providers, shellenv
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
@@ -43,11 +43,12 @@ INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply wit
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
-                 "next_question", "send_reasoning",
-                 "context_window", "max_output_tokens", "model_options", "service_tier")
+                 "next_question", "send_reasoning", "image_max_bytes",
+                 "context_window", "max_output_tokens", "model_options", "service_tier",
+                 "cache_keepalive_s", "cache_keepalive_max")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
-                     "max_output_tokens", "model_options", "service_tier")
+                     "max_output_tokens", "image_max_bytes", "model_options", "service_tier")
 PROJECT_FILES = ("AGENTS.md", "CLAUDE.md")     # per directory, the first that exists
 # Context windows reported by GET /v1/models on the ChatGPT plan, 2026-10-11; the cache in models.json is preferred.
 # Built-in service presets for `freehand login <service>` (label, provider, api_key_env, api_base, default_model).
@@ -56,6 +57,8 @@ SERVICES: dict[str, dict[str, Any]] = {
     "anthropic": {"label": "Anthropic", "provider": providers.ANTHROPIC, "api_key_env": "ANTHROPIC_API_KEY"},
     "openrouter": {"label": "OpenRouter", "provider": providers.CHAT, "api_key_env": "OPENROUTER_API_KEY",
                    "api_base": "https://openrouter.ai/api/v1", "model": "anthropic/claude-opus-5.5"},
+    "aimlapi": {"label": "AI/ML API", "provider": providers.CHAT, "api_key_env": "AIMLAPI_API_KEY",
+                "api_base": "https://api.aimlapi.com/v1", "model": "anthropic/claude-opus-5.5"},
     "gemini": {"label": "Google Gemini", "provider": providers.CHAT, "api_key_env": "GEMINI_API_KEY",
                "api_base": "https://generativelanguage.googleapis.com/v1beta/openai",
                "model": "gemini-4-neon"},
@@ -313,16 +316,19 @@ def validate_speed(cfg: dict[str, Any], model: str, value: Any) -> None:
 def model_changes(config: dict[str, Any], model: str) -> dict[str, Any]:
     """Only explicitly configured per-model options override connection defaults. An effort the model does not take
     becomes the nearest one it does."""
+    # Copilot auto is a router, not the unrelated model named "auto" in a shared catalog.
+    routed = config.get("provider") == providers.COPILOT and model == "auto"
     options = config.get("model_options") or {}
     if not options:
         window = (config.get("model_defaults") or {}).get("context_window")
-        changed: dict[str, Any] = {"context_window": window or context_window(model)}
+        changed: dict[str, Any] = {"context_window": window or (None if routed else context_window(model))}
     else:
         defaults = config.get("model_defaults") or {}
-        changed = {k: defaults.get(k) for k in ("context_window", "max_output_tokens", "request_extra", "service_tier")}
+        changed = {k: defaults.get(k) for k in ("context_window", "max_output_tokens", "image_max_bytes",
+                                                "request_extra", "service_tier")}
         changed["reasoning_effort"] = defaults.get("reasoning_effort", DEFAULT_CONFIG["reasoning_effort"])
         changed.update({k: v for k, v in (options.get(model) or {}).items() if v is not None})
-        if not changed.get("context_window"):
+        if not routed and not changed.get("context_window"):
             changed["context_window"] = context_window(model)
     effort = changed.get("reasoning_effort", config.get("reasoning_effort"))
     fitted = fit_effort(effort, model_efforts({**config, **changed}, model), model)
@@ -604,7 +610,7 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     config["gateway"] = gw
     config["connection_id"] = settings.get("active_connection") or "current"
     config["model_defaults"] = {k: (overrides or {}).get(k, config.get(k)) for k in
-                                ("reasoning_effort", "context_window", "max_output_tokens",
+                                ("reasoning_effort", "context_window", "max_output_tokens", "image_max_bytes",
                                  "request_extra", "service_tier")}
     model = str((overrides or {}).get("model") or config.get("model") or "")
     config.update(model_changes(config, model))
@@ -760,7 +766,7 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     for name in ("config.json", "prompt.md", "snapshots.json"):
         if (d / name).exists():
             shutil.copy2(d / name, new / name)
-    for name in ("images", "snapshots.git"):
+    for name in ("images", imagefiles.DIRECTORY, "snapshots.git"):
         if (d / name).is_dir():
             shutil.copytree(d / name, new / name)
     (new / "log").mkdir(exist_ok=True)
@@ -795,44 +801,55 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     return new
 
 
-def trash(d: Path) -> Path:
-    """Take a session out of every list by moving it to trash/ under Freehand's home (as the web's delete does):
-    not deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere."""
-    # Taken even when no turn has made the lock file yet (a branch that never ran), and held until the folder has
-    # moved: a turn starting meanwhile in another Freehand is refused instead of writing into it.
-    (d / ".state").mkdir(exist_ok=True)
-    lock = fcntl.session_path(d)
+@contextlib.contextmanager
+def locked(d: Path) -> Iterator[None]:
+    """Keep a session idle until its directory has moved or been removed."""
+    home = auth.home()
+    if d.parent not in (sessions_dir(), home / "trash"):
+        raise safepath.OutsideRoot("Not a managed session.")
+    safepath.check_within(home, d / "session.json")
+    # Windows cannot move a directory with an open lock inside. Keep its lock in Freehand's private locks/.
+    lock = fcntl.session_path(sessions_dir() / d.name if os.name == "nt" else d)
+    safepath.check_within(home, lock)
+    if safepath.is_link(lock):
+        raise safepath.OutsideRoot("Session lock is a link.")
     if os.name == "nt":
         fcntl.private_directory(lock.parent)
-    with open(lock, "a+") as f:
+    else:
+        lock.parent.mkdir(exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(lock, flags, 0o600), "r+") as f:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError("the model is working in that session in another Freehand; stop it there "
                                "first") from None
+        yield
+
+
+def trash(d: Path) -> Path:
+    """Take a session out of every list by moving it to trash/ under Freehand's home (as the web's delete does):
+    not deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere."""
+    with locked(d):
         return _move_to_trash(d)
 
 
 def purge(d: Path) -> None:
     from freehand.fileops import discard
-    if os.name != "nt":
-        discard(d)
-        return
-    lock = fcntl.session_path(sessions_dir() / d.name)
-    fcntl.private_directory(lock.parent)
-    with lock.open("a+") as stream:
-        try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError("The session is still in use. Stop it first.") from None
-        discard(d)
-    if not (sessions_dir() / d.name).exists():
-        lock.unlink(missing_ok=True)
+    with locked(d):
+        if os.name == "nt":
+            safepath.check_within(auth.home(), auth.home() / "deleting" / d.name)
+            discard(d)
+        else:
+            safepath.remove(auth.home(), d)
+    if os.name == "nt" and not (sessions_dir() / d.name).exists():
+        fcntl.session_path(sessions_dir() / d.name).unlink(missing_ok=True)
 
 
 def _move_to_trash(d: Path) -> Path:
     import shutil
     target = auth.home() / "trash" / d.name
+    safepath.check_within(auth.home(), target)
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():
         target = target.with_name(f"{d.name}-{int(time.time())}")

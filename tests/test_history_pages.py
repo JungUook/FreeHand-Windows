@@ -130,6 +130,10 @@ def test_long_single_turn_has_bounded_pages_with_whole_tools(client, monkeypatch
     c.mine()
     chunks = list(pages(client, sid))
     assert chunks[0]["continuation"]["n"] == 0 and chunks[-1]["continuation"] is None
+    assert chunks[0]["previews"][0]["text"] == "long task"
+    cursor = chunks[0]["older"]
+    assert client.request(f"/api/sessions/{sid}?history=sent&before={cursor}") == (
+        200, {"sent": ["long task"], "older": None})
     result = [event for chunk in reversed(chunks) for event in chunk["history"]]
     assert result == control.history(c.dir)
     assert result[-2]["cut"]
@@ -146,3 +150,6 @@ def test_incremental_journal_ignores_partial_writes_and_resets_on_replace(tmp_pa
     assert len(index.page().events) == 2
     index.path.write_bytes(b'{"kind":"user","text":"new"}\n')
     assert index.page().events == [{"kind": "user", "text": "new"}]
+    with index.path.open("ab") as file:
+        file.write(b'{"kind":"assistant","text":"last"}')
+    assert index.page().events[-1] == {"kind": "assistant", "text": "last"}

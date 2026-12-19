@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -13,7 +14,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from freehand import __version__, modelmetadata
+from freehand import __version__, modelmetadata, safepath
 from freehand.runtime import agent as runtime
 from freehand.runtime import auth, providers, shellenv
 
@@ -26,6 +27,7 @@ KEY_SERVICES = {
     "openai": ("OpenAI", providers.RESPONSES, "OPENAI_API_KEY"),
     "anthropic": ("Anthropic", providers.ANTHROPIC, "ANTHROPIC_API_KEY"),
     "openrouter": ("OpenRouter", providers.CHAT, "OPENROUTER_API_KEY"),
+    "aimlapi": ("AI/ML API", providers.CHAT, "AIMLAPI_API_KEY"),
     "gemini": ("Google Gemini", providers.CHAT, "GEMINI_API_KEY"),
     "deepseek": ("DeepSeek", providers.CHAT, "DEEPSEEK_API_KEY"),
     "kimi": ("Moonshot Kimi", providers.CHAT, "MOONSHOT_API_KEY"),
@@ -408,7 +410,7 @@ def cmd_models(args: argparse.Namespace) -> int:
             models = auth.list_models(token, base)
             session.refresh_models(token, base, timeout=5)
         else:
-            key = providers.api_key(env)
+            key = providers.request_key(env)
             if not key and base.rstrip("/") == prov.api_base.rstrip("/"):
                 print(session.credentials_problem({"provider": name}) or f"Set {env}.", file=sys.stderr)
                 return 1
@@ -493,7 +495,11 @@ def cmd_check(args: argparse.Namespace) -> int:
             return 1
         base = str(cfg.get("api_base") or "")
         env = str(cfg.get("api_key_env") or "")
-        key = providers.api_key(env)
+        try:
+            key = providers.request_key(env)
+        except auth.NeedLogin as exc:
+            print(exc, file=sys.stderr)
+            return 1
         print(f"Freehand {__version__} check: {prov_name} at {base}")
         slugs = []
         try:
@@ -731,16 +737,22 @@ def cmd_sessions(args: argparse.Namespace) -> int:
             else:
                 print(text)
             return 0
-        if not args.yes and input(f"Delete session {d.name} ({session.info(d).get('title') or 'untitled'})? [y/N] ").lower() != "y":
-            return 1
-        import shutil
+        if not args.yes:
+            title = session.info(d).get("title") or "untitled"
+            try:
+                if input(f"Delete session {d.name} ({title})? [y/N] ").lower() != "y":
+                    return 1
+            except EOFError:
+                print("No answer; nothing was deleted (use -y).", file=sys.stderr)
+                return 1
         from freehand.runtime import calltrace
         try:
             session.purge(d)
+            with contextlib.suppress(OSError):
+                safepath.remove(auth.home(), calltrace.trace_dir(d))
         except (OSError, RuntimeError) as exc:
             print(f"Could not delete session {d.name}: {exc}", file=sys.stderr)
             return 1
-        shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
         print(f"Deleted {d.name}")
         return 0
     rows = session.all_sessions()
@@ -1105,10 +1117,18 @@ def cmd_gc(args: argparse.Namespace) -> int:
     def remove(path: Path, label: str, marker: str = "") -> bool:
         from freehand import fileops
         nonlocal freed, failed
-        size = _dir_bytes(path)
+        try:
+            safepath.check_within(home, path)
+        except OSError:
+            actions.append(f"  skipped {label}: it is reached through a link or is not under {home}")
+            return False
+        size = 0 if safepath.is_link(path) else _dir_bytes(path)
         if not dry:
             try:
-                fileops.remove(path, marker=marker)
+                if marker:  # keep the snapshot marker until everything else has been removed
+                    fileops.remove(path, marker=marker)
+                else:
+                    safepath.remove(home, path)
             except OSError as exc:
                 failed = True
                 freed += max(0, size - _dir_bytes(path))
@@ -1171,13 +1191,15 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 remove(out_dir, f"sessions/{entry.name}/log/outputs")
     # 4. Stale snapshot repos (workdir gone) + git gc --auto on active ones
     snaps = home / "snapshots"
-    if snaps.is_dir():
+    if snaps.is_dir() and not safepath.is_link(snaps):
         for repo in sorted(snaps.iterdir()):
-            if not repo.is_dir():
-                continue
+            if safepath.is_link(repo) or not repo.is_dir():
+                continue                             # a snapshot repository is a real folder Freehand made
             wf = repo / "workdir"
             # NTFS may timestamp a new directory at the same clock tick as gc --days 0.
             expired = (os.name == "nt" and float(args.days) == 0) or repo.stat().st_mtime < cutoff
+            if safepath.is_link(wf):
+                continue
             if wf.is_file():
                 target = Path(wf.read_text(encoding="utf-8", errors="replace").strip())
                 # An unmounted drive looks like a deleted project, so the repo also has to be old.
@@ -1186,7 +1208,7 @@ def cmd_gc(args: argparse.Namespace) -> int:
                     continue
             elif os.name == "nt" and expired:
                 import re
-                if re.fullmatch(r".+-[0-9a-f]{16}", repo.name) and not repo.is_symlink():
+                if re.fullmatch(r".+-[0-9a-f]{16}", repo.name):
                     remove(repo, f"snapshots/{repo.name} (missing marker)")
                     continue
             if not dry and shellenv.which("git.exe" if os.name == "nt" else "git") and (repo / "HEAD").exists():

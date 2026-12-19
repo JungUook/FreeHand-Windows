@@ -20,9 +20,9 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-from freehand import mcp, session
+from freehand import mcp, safepath, session
 from freehand.local_socket import LocalSocket, socket_parent
-from freehand.runtime import filelock as fcntl, shellenv
+from freehand.runtime import filelock as fcntl, pylaunch, shellenv
 
 MAX_BYTES = 16 * 1024 * 1024
 MARKER = ".state/acp-mcp.json"
@@ -185,8 +185,8 @@ class Slot:
                     self.replies = queue.Queue(maxsize=1)
                     # a frozen desktop CLI has no -m: its entry point (desktop/bundle_entry.py) runs the worker
                     command = ([sys.executable, "__acp_mcp__"] if getattr(sys, "frozen", False)
-                               else [sys.executable, "-m", "freehand.acp_mcp"])
-                    self.proc = shellenv.launch(command,
+                               else pylaunch.module_command("freehand.acp_mcp"))
+                    self.proc = shellenv.launch(command, env=pylaunch.child_env(),
                                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                                  stderr=subprocess.DEVNULL)
                     proc, replies = self.proc, self.replies
@@ -228,7 +228,7 @@ def socket_directory():
     # The marker cannot be unlinked while the broker holds it open on Windows. Never remove unrelated temp data.
     for folder in parent.glob("fh-acp-*"):
         with contextlib.suppress(OSError):
-            if folder.resolve().parent != parent.resolve() or folder.is_symlink():
+            if safepath.is_link(folder) or folder.resolve().parent != parent.resolve():
                 continue
             (folder / ".freehand-acp").unlink()
             (folder / "mcp.sock").unlink(missing_ok=True)

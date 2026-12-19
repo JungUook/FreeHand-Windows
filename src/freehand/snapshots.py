@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from freehand import safepath
 from freehand.runtime import shellenv
 from freehand.runtime.shellenv import git_executable
 
@@ -59,7 +60,7 @@ class SnapshotConflict(SnapshotError):
                          "places. Nothing was restored, so those changes are kept.")
 
 
-def _batches(paths: list[str]):
+def path_batches(paths: list[str]):
     # Leave room for the executable, git config, work tree and repository paths in CreateProcessW.
     group, units = [], 0
     for path in paths:
@@ -537,7 +538,7 @@ class Snapshots:
     def _tree(self, commit: str, paths: list[str]) -> dict[str, tuple[str, str]]:
         """path -> (mode, object id) in *commit*, for those of *paths* it has."""
         wanted, found = set(paths), {}
-        for group in _batches(paths):
+        for group in path_batches(paths):
             for row in self._git("ls-tree", "-r", "-z", "--full-tree", commit, "--", *group).split("\0"):
                 meta, _, path = row.partition("\t")
                 if path in wanted:
@@ -588,7 +589,7 @@ class Snapshots:
         counts, and the unified diff (cut at *max_chars*). *path* narrows it to a file or a folder."""
         spec = ["--", path] if path else ["--", *(f":(literal){p}" for p in paths)] if paths else []
         if os.name == "nt" and paths and not path:
-            groups = list(_batches(list(dict.fromkeys(spec[1:]))))
+            groups = list(path_batches(list(dict.fromkeys(spec[1:]))))
             if len(groups) > 1:
                 with self._locked():
                     to = to or self._commit("now")
@@ -693,14 +694,12 @@ class Snapshots:
                 self._remove(path)
             elif isinstance(result, bytes):
                 self._clear_dir(path)
-                (self.workdir / path).parent.mkdir(parents=True, exist_ok=True)
-                (self.workdir / path).write_bytes(result)
+                safepath.write_bytes(self.workdir, self.workdir / path, result)
             else:
                 self._clear_dir(path)
                 by_source.setdefault(source, []).append(path)
         for source, paths in by_source.items():
-            for group in _batches(paths):
-                self._git("checkout", source, "--", *group)
+            self._checkout(source, paths)
         # The files as they were, should the person want back what the overwrite replaced.
         self.overwritten = (now, conflicts) if conflicts else None
         return changes
@@ -736,27 +735,36 @@ class Snapshots:
         try:
             for _, path in changes:
                 target = self.workdir / path
+                # Every path is checked before anything changes: a link on the way would carry the restore out of
+                # the working folder, so the whole restore is refused rather than done in part.
+                try:
+                    safepath.check_within(self.workdir, target)
+                except safepath.OutsideRoot:
+                    raise SnapshotError(f"Cannot restore files: {path} is reached through a link or lies outside "
+                                        f"{self.workdir}. No files were changed; checkpoints were kept.") from None
                 # Old file paths can now be inside a repository, even when that repository is not selected.
                 for parent in target.parents:
                     if parent == self.workdir or parent in checked:
                         break
                     check(parent)
                     checked.add(parent)
-                if target.is_dir() and not target.is_symlink():
+                if not safepath.is_link(target) and target.is_dir():
                     # Do not follow links: removing a link does not remove the repository it points to.
-                    for directory, _, _ in os.walk(target, onerror=unreadable, followlinks=False):
+                    for directory, dirs, _ in os.walk(target, onerror=unreadable, followlinks=False):
+                        if os.name == "nt":
+                            dirs[:] = [d for d in dirs if not safepath.is_link(Path(directory) / d)]
                         check(Path(directory))
         except OSError as exc:
             raise SnapshotError(f"Cannot check restore paths: {exc}. "
                                 "No files were changed; checkpoints were kept.") from None
 
     def _remove(self, path: str) -> None:
-        from freehand.fileops import remove
         target = self.workdir / path
         try:
-            remove(target)
+            safepath.remove(self.workdir, target)
             parent = target.parent
-            while parent != self.workdir and parent.is_dir() and not any(parent.iterdir()):
+            while (parent != self.workdir and not safepath.is_link(parent)
+                   and parent.is_dir() and not any(parent.iterdir())):
                 parent.rmdir()
                 parent = parent.parent
         except OSError as exc:
@@ -764,12 +772,16 @@ class Snapshots:
 
     def _clear_dir(self, path: str) -> None:
         target = self.workdir / path
-        if target.is_dir() and not target.is_symlink():
-            from freehand.fileops import remove
+        if safepath.is_link(target) or target.is_dir():
             try:
-                remove(target)
+                safepath.remove(self.workdir, target)
             except OSError as exc:
                 raise SnapshotError(f"Could not clear {path}: {exc}") from exc
+
+    def _checkout(self, commit: str, paths: list[str]) -> None:
+        # Count the literal prefix in the Windows command-line budget as well.
+        for group in path_batches([f":(literal){p}" for p in paths]):
+            self._git("checkout", commit, "--", *group)
 
     def _restore(self, commit: str, changes: list[tuple[str, str]] | None = None) -> list[tuple[str, str]]:
         if changes is None:
@@ -782,8 +794,7 @@ class Snapshots:
             else:
                 self._clear_dir(path)
                 to_checkout.append(path)
-        for group in _batches(to_checkout):
-            self._git("checkout", commit, "--", *group)
+        self._checkout(commit, to_checkout)
         return changes
 
 
