@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 import test_web_e2e as e2e
 import test_workbench as wb
+from freehand import window_control
 from test_web_workbench import start
 
 chrome_page = e2e.chrome_page
@@ -44,13 +47,23 @@ def press_enter(page):
                                          "windowsVirtualKeyCode": 13})
 
 
-def assert_three_header_icons(page):
-    assert page.eval("(() => {const buttons = [...document.querySelectorAll('.head-tools button')]; "
-                     "const boxes = buttons.map(b => b.getBoundingClientRect()); "
-                     "return buttons.length === 3 && buttons.every(b => b.checkVisibility() && !b.textContent) "
-                     "&& boxes.every(b => b.width === 30 && b.height === 30 && b.top === boxes[0].top) "
-                     "&& boxes[1].left - boxes[0].right === boxes[2].left - boxes[1].right "
-                     "&& boxes[2].right <= innerWidth && $('title').getBoundingClientRect().right <= boxes[0].left})()")
+def assert_header_icons(page, supported):
+    selectors = ["#window-control", "#more", ".workspace-menu", ".panel-toggle"]
+    expected = selectors if supported else selectors[1:]
+    layout = page.eval("""(selectors => {
+      const buttons = [...document.querySelectorAll('.head-tools button')].filter(b => b.checkVisibility());
+      const boxes = buttons.map(b => b.getBoundingClientRect());
+      return {
+        names: buttons.map(b => selectors.find(s => b.matches(s))),
+        icons: buttons.every(b => b.querySelector('svg') && !b.textContent),
+        aligned: boxes.every(b => b.width === 30 && b.height === 30 && b.top === boxes[0].top),
+        gaps: boxes.slice(1).map((b, i) => b.left - boxes[i].right),
+        fits: boxes.every(b => b.right <= innerWidth && $('title').getBoundingClientRect().right <= b.left),
+      };
+    })(""" + json.dumps(selectors) + ")")
+    assert layout["names"] == expected
+    assert layout["icons"] and layout["aligned"] and layout["fits"], layout
+    assert min(layout["gaps"]) > 0 and len(set(layout["gaps"])) == 1, layout
 
 
 def test_menu_triggers_toggle_with_real_pointer_and_keyboard_events(client, chrome_page):
@@ -188,7 +201,9 @@ def test_settings_dismisses_only_a_complete_backdrop_click(client, chrome_page):
     assert not chrome_page.exceptions
 
 
-def test_header_has_three_aligned_icons_with_and_without_a_project(client, chrome_page):
+@pytest.mark.parametrize("supported", [False, True], ids=["standard", "window-control"])
+def test_header_has_aligned_icons_with_and_without_a_project(client, chrome_page, monkeypatch, supported):
+    monkeypatch.setattr(window_control, "SUPPORTED", supported)
     project = wb.create(client)
     conversation = wb.create(client, True)
     start(chrome_page, client, project)
@@ -197,7 +212,7 @@ def test_header_has_three_aligned_icons_with_and_without_a_project(client, chrom
         chrome_page.eval("setChanges({files:[{path:'example.txt'}], label:'Current turn'})")
         for width, height in [(1440, 900), (800, 700), (390, 700), (320, 620)]:
             chrome_page.set_viewport(width, height)
-            assert_three_header_icons(chrome_page)
+            assert_header_icons(chrome_page, supported)
         workspace_menu(chrome_page)
         assert chrome_page.eval("document.querySelector('.overview-changes .overview-hint').textContent") == "1 file"
         menu_item(chrome_page, "Terminal")
@@ -208,10 +223,10 @@ def test_header_has_three_aligned_icons_with_and_without_a_project(client, chrom
         chrome_page.set_viewport(1440, 900)
         chrome_page.eval("document.querySelector('.panel-toggle').click()")
         chrome_page.wait_for("!$('drawer').hidden")
-        assert_three_header_icons(chrome_page)
+        assert_header_icons(chrome_page, supported)
         assert chrome_page.eval("document.querySelector('.panel-toggle').getAttribute('aria-pressed')") == "true"
         chrome_page.eval("document.querySelector('.panel-toggle').click(); clearSession()")
-        assert_three_header_icons(chrome_page)
+        assert_header_icons(chrome_page, supported)
         assert chrome_page.eval("$('more').disabled && view.changes === null")
         if sid == project:
             chrome_page.eval("keep('freehand.panelTab', 'changes'); document.querySelector('.panel-toggle').click()")
