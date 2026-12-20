@@ -53,6 +53,7 @@ def plan(monkeypatch):
 
 def test_selected_window_uses_only_latest_frame_and_preserves_goal_and_tool_pairs(plan, monkeypatch):
     window = Window()
+    monkeypatch.setattr(window_control, "SUPPORTED", True)
     monkeypatch.setitem(sys.modules, "freehand.window_native", SimpleNamespace(windows=lambda: [window]))
     service = window_control.WindowControl()
     target = service.post("windows", {})["windows"][0]["id"]
