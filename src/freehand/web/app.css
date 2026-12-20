@@ -1009,6 +1009,9 @@ dialog.picture::backdrop { background: rgba(10, 10, 14, .78); }
   .picture-close { grid-row: 1; grid-column: 4; }
 }
 dialog.picture .picture-error { color: inherit; }
+dialog.picture .picture-retry { width: auto; padding: 0 12px; margin-left: 10px; }
+.md-img-error { color: var(--muted); padding: 4px 8px; border: 1px solid var(--hair); border-radius: 6px;
+                text-decoration: underline; overflow-wrap: anywhere; }
 /* an image the model shows in a reply: within the column, whole on a click */
 .say img.md-img { display: block; max-width: min(400px, 100%); max-height: 200px; object-fit: contain; margin: 10px 0;
                   border-radius: 8px; border: 1px solid var(--hair); cursor: zoom-in; }
@@ -1100,6 +1103,22 @@ a, .file-open { color: var(--link); }
 #thumbs .file-card-meta { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #thumbs .file-card-remove { flex: none; width: 24px; height: 24px; border-radius: 6px; color: var(--muted); }
 #thumbs .file-card-remove .i { width: 13px; height: 13px; }
+#thumbs :is(.file:not(.bad), .file-card) { cursor: pointer; }
+#thumbs :is(.file, .file-card):has([role=button]):is(:hover, :focus-within) { border-color: var(--muted); }
+dialog.attachment-preview { width: min(840px, calc(100vw - 32px)); padding: 0; overflow: hidden; }
+dialog.attachment-preview[open] { display: flex; flex-direction: column; }
+.attachment-header { display: flex; align-items: center; gap: 16px; padding: 12px 16px;
+                     border-bottom: 1px solid var(--hair); }
+.attachment-header h2 { flex: 1; min-width: 0; margin: 0; white-space: nowrap; overflow: hidden;
+                        text-overflow: ellipsis; }
+.attachment-content { min-height: 0; overflow: auto; padding: 16px; }
+.attachment-content pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.attachment-content .preview-pdf { display: block; height: 68vh; }
+.preview-office { overflow-wrap: anywhere; user-select: text; }
+.preview-office .document-line { margin: 0 0 .65em; font-size: 14px; line-height: 1.65; color: var(--ink);
+                                 white-space: pre-wrap; }
+.preview-office h3 { margin: 1em 0 .6em; font-size: 15px; }
+.preview-office .sheet-scroll { overflow: auto; }
 .model-heading { font: 600 11px/1.5 var(--sans); color: var(--muted); margin: 8px 10px 4px; }
 .pop.models .star { display: inline-flex; margin: -4px -6px -4px 2px; padding: 4px; border-radius: 6px; flex: none;
                     color: var(--faint); visibility: hidden; }
@@ -1120,7 +1139,8 @@ a, .file-open { color: var(--link); }
 #drawer-tools .btn.toggle[aria-pressed="true"] { background: var(--press); color: var(--ink); }
 #drawer-tools .tools-rule { width: 1px; height: 16px; margin: 0 4px; background: var(--hair); }
 /* what can be done to one file sits at its foot, quietly, rather than as two more boxes */
-.d-tools { display: flex; justify-content: flex-end; gap: 2px; padding: 4px 6px; border-top: 1px solid var(--hair);
+.d-tools { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 2px; padding: 4px 6px;
+  border-top: 1px solid var(--hair);
   background: var(--side); }
 .d-tools:empty { display: none; }
 .d-tools .quiet { font-size: 12px; }

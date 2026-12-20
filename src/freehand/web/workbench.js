@@ -545,6 +545,9 @@
           more.append(icon("more"));
           more.addEventListener("click", () => rowMenu(more, item, f));
           item.append(name, el("span", "sub", f.directory ? "" : size(f.bytes)), more);
+          item.addEventListener("click", (event) => {
+            if (!event.target.closest("button")) name.click();
+          });
           tree.append(item);
         }
         if (!found.length) {
@@ -698,11 +701,14 @@
               if (check.checked) chosen.add(f.path); else chosen.delete(f.path);
               selection.hidden = !chosen.size;
             });
-            const name = button("", () => show(f, false), "file-name");
+            const preview = f.worktree !== "D" && f.index !== "D" && isBinaryPreview(f.path);
+            const name = button("", () => preview ? previewFile(sid, data.root + "/" + f.path) : show(f, false),
+                                "file-name");
             const code = `${f.index}${f.worktree}`.trim() || "M";
             name.replaceChildren(el("span", `git-st st-${code[0] === "?" ? "U" : code[0]}`, code), el("span", "",
               f.path));
             const line = row(check, name);
+            if (preview) line.append(button("Diff", () => show(f, false)));
             if (f.unchecked) {
               line.title = tr("A content filter this repository configures was not run, so this file may not have "
                 + "changed", "此仓库配置的内容过滤器未运行，该文件可能并未改动");

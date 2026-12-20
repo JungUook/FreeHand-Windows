@@ -34,8 +34,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from freehand import (__version__, attachments, connections, export, jobs, mcp, modelicons, session, ui, usercommands,
-                      window_control, workbench)
+from freehand import (__version__, attachments, connections, export, jobs, mcp, modelicons, office_preview, safepath,
+                      session, ui, usercommands, window_control, workbench)
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, filelock, providers
@@ -98,6 +98,36 @@ DOWNLOAD_MAX = 100_000_000
 TEXT_PREVIEW_MAX = 2_000_000
 
 
+def _project_relative(workdir: Path, relative: Path) -> Path | None:
+    """An answer may be relative to a repository one level below the session's working folder."""
+    if relative.anchor or len(relative.parts) < 2 or ".." in relative.parts or relative.parts[0].startswith("."):
+        return None
+    found = None
+    with os.scandir(workdir) as entries:
+        for i, entry in enumerate(entries):
+            if i >= 256:
+                return None  # Never guess after a partial search in a large folder.
+            folder = Path(entry.path)
+            if entry.name.startswith(".") or not entry.is_dir(follow_symlinks=False) or safepath.is_link(folder):
+                continue
+            if not (folder / ".git").exists() and not (folder / "AGENTS.md").is_file():
+                continue
+            candidate = folder / relative
+            try:
+                safepath.check_within(folder, candidate)
+                if safepath.is_link(candidate) or not candidate.is_file():
+                    continue
+                resolved = candidate.resolve(strict=True)
+            except (OSError, RuntimeError):
+                continue
+            if not resolved.is_relative_to(folder):
+                continue
+            if found:
+                raise ApiError(409, "This path matches multiple projects. Include the project folder in the link.")
+            found = resolved
+    return found
+
+
 def linked_file(c: Controller, raw: str) -> Path:
     """Use the session's actual cwd (also for No project), never the server's launch directory.
 
@@ -106,7 +136,11 @@ def linked_file(c: Controller, raw: str) -> Path:
     """
     if not isinstance(raw, str) or not raw or any(ord(ch) < 32 for ch in raw):
         raise ApiError(400, "That is not a local file path.")
-    if raw.lower().startswith("file:"):
+    # A relative filename followed by a source line resembles a URI scheme.
+    if re.fullmatch(r"[\w.-]+\.\w+(?::\d+){1,2}", raw):
+        raw = raw.partition(":")[0]
+    file_url = raw.lower().startswith("file:")
+    if file_url:
         try:
             url = urllib.parse.urlsplit(raw)
         except ValueError:
@@ -119,12 +153,14 @@ def linked_file(c: Controller, raw: str) -> Path:
     elif (re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", raw)
           and not (os.name == "nt" and re.match(r"^[a-zA-Z]:[/\\]", raw))):
         raise ApiError(400, "That is not a local file path.")
+    # File listings supply a literal path. Markdown may instead contain a URL-encoded path.
+    literal = raw
     raw = urllib.parse.unquote(raw)
     if raw.startswith(("//", "\\")) or any(ord(ch) < 32 for ch in raw):
         raise ApiError(400, "That is not a local file path.")
     if os.name == "nt":
         from freehand.windows_tools import native_path, remote
-        raw = native_path(raw)
+        raw, literal = native_path(raw), native_path(literal)
         if remote(raw) or remote(c.agent.cfg.get("workdir") or c.cwd):
             raise ApiError(400, "Only local files can be previewed.")
     workdir = Path(c.agent.cfg.get("workdir") or c.cwd).expanduser().resolve()
@@ -132,15 +168,29 @@ def linked_file(c: Controller, raw: str) -> Path:
     if os.name != "nt":
         roots.add(Path("/tmp").resolve())
     try:
-        path = Path(raw).expanduser()
-        path = (path if path.is_absolute() else workdir / path).resolve()
-        if (not any(path == r or r in path.parents for r in roots)
-                and not workbench.in_related_worktree(workdir, path)):
-            raise ApiError(404, "This file is outside the session's working directory, its Git worktrees, "
-                           "and the session or temporary directories.")
-        if not path.is_file():
-            raise ApiError(404, "This file no longer exists, or is not a regular file.")
-        return path
+        options = [raw] if file_url else [literal, raw]
+        # Keep a real '#' in a filename. Only strip Markdown fragments and line references on a miss.
+        if not file_url:
+            plain = re.sub(r"[:][0-9]+(?::[0-9]+)?$", "", raw.split("#", 1)[0])
+            if plain and Path(plain).suffix:
+                options.append(plain)
+        relative = None
+        for name in dict.fromkeys(options):
+            if os.name == "nt" and (remote(name) or ":" in name[2:]):
+                continue
+            ref = Path(name).expanduser()
+            path = (ref if ref.is_absolute() else workdir / ref).resolve()
+            if (not any(path == r or r in path.parents for r in roots)
+                    and not workbench.in_related_worktree(workdir, path)):
+                raise ApiError(404, "This file is outside the session's working directory, its Git worktrees, "
+                               "and the session or temporary directories.")
+            if path.is_file():
+                return path
+            if not ref.is_absolute() and not file_url:
+                relative = ref
+        if relative and (project_file := _project_relative(workdir, relative)):
+            return project_file
+        raise ApiError(404, "This file no longer exists, or is not a regular file.")
     except (OSError, ValueError, RuntimeError):
         raise ApiError(404, "This file could not be found or read.") from None
 
@@ -158,8 +208,18 @@ def linked_file_info(path: Path) -> dict[str, Any]:
 def file_preview(path: Path) -> dict[str, Any]:
     """Only data; executable documents are served separately by HTMLPreviews."""
     info = linked_file_info(path)
-    image = path.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp"}
-    if path.suffix.lower() in {".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".zip"}:
+    image = path.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+    if path.suffix.lower() in office_preview.OFFICE:
+        try:
+            with path.open("rb") as stream:
+                data = stream.read(office_preview.MAX_BYTES + 1)
+            if len(data) > office_preview.MAX_BYTES:
+                raise ApiError(413, "Document preview is limited to 24 MB. Use Open in app.", file=info)
+            return {**info, **office_preview.preview(data, path.suffix.lower()), "size": len(data)}
+        except (ValueError, OSError):
+            raise ApiError(415, "This document has no readable preview. Download it or open it in an app.",
+                           file=info) from None
+    if path.suffix.lower() == ".zip":
         raise ApiError(415, "This document type has no inline preview. "
                        "Download it or open it with an app instead.", file=info)
     if path.suffix.lower() == ".pdf":
@@ -181,7 +241,17 @@ def file_preview(path: Path) -> dict[str, Any]:
             data = f.read(limit + 1)
         if len(data) > limit:
             raise ApiError(413, "This file grew beyond the preview limit. Download it instead.", file=info)
-        text = data.decode("utf-8-sig")
+        if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+            text = data.decode("utf-16")
+        else:
+            try:
+                text = data.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                if path.suffix.lower() not in EDITOR_FILES | {".rst", ".conf"}:
+                    raise
+                text = data.decode("cp949")
+                if not re.search("[가-힣]", text):
+                    raise
         if any(ord(c) < 32 and c not in "\n\r\t\f" for c in text):
             raise ValueError
     except (UnicodeError, ValueError):
@@ -1179,6 +1249,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def post(self, parts: list[str], data: dict[str, Any]) -> dict[str, Any]:
         hub = self.hub
+        if parts == ["api", "attachment-preview"]:
+            # Drafts can precede a session. Parse only the selected bytes, never a caller-supplied path.
+            encoded, suffix = data.get("content"), data.get("extension")
+            if not isinstance(suffix, str) or suffix not in office_preview.OFFICE or not isinstance(encoded, str):
+                raise ApiError(400, "Choose a supported document.")
+            if len(encoded) > 4 * office_preview.MAX_BYTES // 3:
+                raise ApiError(413, "Document preview is limited to 24 MB.")
+            try:
+                return office_preview.preview(base64.b64decode(encoded, validate=True), suffix)
+            except (ValueError, binascii.Error):
+                raise ApiError(415, "This document has no readable preview.") from None
         if len(parts) == 3 and parts[:2] == ["api", "window-control"]:
             try:
                 return hub.window_control.post(parts[2], data)

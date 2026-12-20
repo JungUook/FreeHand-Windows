@@ -1162,39 +1162,24 @@ class Controller:
         """An image the model shows in a reply (`![...](path)`): read for the page, but only an image (by its bytes),
         and only from the working directory, its Git worktrees, the session or the temp directories, so a reply
         cannot put an unrelated file of the machine on the page."""
-        import tempfile
-        from freehand import workbench
         from freehand.runtime.agent import image_mime
-        from freehand.server import ApiError
-        if os.name != "nt":
-            raw = raw.removeprefix("file://")
-        else:
-            from urllib.parse import unquote, urlsplit
-            from freehand.windows_tools import native_path, remote
-            if raw.lower().startswith("file:"):
-                try:
-                    url = urlsplit(raw)
-                except ValueError:
-                    raise ApiError(404, "No such image here.") from None
-                if url.netloc not in ("", "localhost") or not url.path.startswith("/"):
-                    raise ApiError(404, "No such image here.")
-                raw = url.path
-            raw = native_path(unquote(raw))
-            if raw.startswith("\\") or remote(raw) or remote(self.agent.cfg.get("workdir") or self.cwd):
-                raise ApiError(404, "No such image here.")
-        workdir = Path(self.agent.cfg.get("workdir") or self.cwd).expanduser().resolve()
-        path = Path(raw).expanduser()
-        path = (path if path.is_absolute() else workdir / path).resolve()
-        roots = {workdir.resolve(), self.dir.resolve(), Path(tempfile.gettempdir()).resolve()}
-        if os.name != "nt":
-            roots.add(Path("/tmp").resolve())
-        if (not path.is_file() or (not any(path == r or r in path.parents for r in roots)
-                                  and not workbench.in_related_worktree(workdir, path))):
-            raise ApiError(404, "No such image here.")
-        if path.stat().st_size > self.IMAGE_FILE_MAX:
+        from freehand.server import ApiError, linked_file
+        try:
+            path = linked_file(self, raw)
+        except ApiError as exc:
+            if exc.status == 409:
+                raise
+            raise ApiError(404, "No such image here.") from None
+        try:
+            with path.open("rb") as stream:
+                data = stream.read(self.IMAGE_FILE_MAX + 1)
+        except OSError:
+            raise ApiError(404, "The image could not be read.") from None
+        if len(data) > self.IMAGE_FILE_MAX:
             raise ApiError(413, "The image is too large to show.")
-        data = path.read_bytes()
         kind = image_mime(data)
+        if not kind and path.suffix.lower() == ".bmp" and data.startswith(b"BM"):
+            kind = "image/bmp"
         if not kind:
             raise ApiError(404, "That is not an image.")
         return data, kind

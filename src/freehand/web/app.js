@@ -1364,11 +1364,18 @@ function fileClick(event) {
   const sid = view.session, path = target.dataset.file || target.dataset.path;
   if (event.type === "contextmenu" || target.classList.contains("file-more")) void fileMenu(target, sid, path);
   else if (target.matches("img.md-img")) viewPicture({ target });
+  else if (target.matches(".sent-file") && sentDocuments.has(sid + "\n" + path)) {
+    void openAttachment(sentDocuments.get(sid + "\n" + path));
+  }
   else previewFile(sid, path);
 }
 
 // Every image entry point shares the same fitted, zoomable viewer; documents keep their side-panel tabs.
-const isImagePath = (path) => /\.(png|jpe?g|gif|webp)$/i.test(path);
+const isImagePath = (path) => /\.(png|jpe?g|gif|webp|bmp)$/i.test(path);
+const documentType = (name) => name.toLowerCase().match(/\.(pdf|docx|xlsx|pptx|odt|ods|odp)$/)?.[0];
+const isBinaryPreview = (path) => isImagePath(path) || Boolean(documentType(path));
+// Never serve an SVG document on the app origin or insert its markup into the page. Decode as an image only.
+const svgImage = (text) => "data:image/svg+xml;charset=utf-8," + encodeURIComponent(text);
 // Pictures shown together are stepped through together: one message's attachments, the composer's, one reply's.
 const PICTURES = ".pics > img, .image-preview > img, img.md-img[src]";
 function viewPicture(event) {
@@ -1396,7 +1403,7 @@ async function copyPicture(img) {
 
 async function savePicture({ url, title, path }) {
   const name = path ? path.split(/[\\/]/).pop() : title;
-  const filename = isImagePath(name) ? name : "image";
+  const filename = isImagePath(name) || /\.svg$/i.test(name) ? name : "image";
   // Attachments already have a download URL. Keep session tickets out of the download history.
   if (/^(blob|data):/.test(url)) { saveURL(url, filename); return; }
   try { saveBlob(await fetchBlob(url), filename); }
@@ -1592,7 +1599,9 @@ function showPictures(pictures, at) {
         loaded = true; paint();
       }, { once: true });
       picture.addEventListener("error", () => {
-        if (alive && img === picture) stage.replaceChildren(el("p", "picture-error", "Could not load this image."));
+        if (!alive || img !== picture) return;
+        const error = el("p", "picture-error", "Could not load this image.");
+        stage.replaceChildren(error, button("picture-retry", "Retry", "Retry image", () => show(at)));
       }, { once: true });
       stage.replaceChildren(picture);
       paint();
@@ -1639,8 +1648,22 @@ function showPictures(pictures, at) {
   }, "picture").finally(() => cleanup());
 }
 
+function resolveDocumentLinks(node, source) {
+  // Anchor embedded links to the resolved document, including a Markdown file opened through a symlink.
+  if (!source) return;
+  const path = source.replaceAll("\\", "/");
+  const folder = path.slice(0, path.lastIndexOf("/") + 1);
+  for (const entry of node.querySelectorAll("img.md-img[data-path], [data-file]")) {
+    const key = entry.matches("img") ? "path" : "file";
+    const ref = entry.dataset[key];
+    if (!/^(?:[a-z][a-z0-9+.-]*:|[/\\]|~[/\\])/i.test(ref) || /^[\w.-]+\.\w+(?::\d+){1,2}$/.test(ref)) {
+      entry.dataset[key] = folder + ref;
+    }
+  }
+}
+
 function bindReplyImages(node) {
-  for (const img of node.querySelectorAll("img.md-img:not([src])")) {
+  for (const img of node.querySelectorAll("img.md-img:not([src]):not([data-loading])")) {
     if (!view.session) { img.replaceWith(img.alt || img.dataset.path); continue; }
     img.loading = "lazy";
     img.title = img.dataset.path;
@@ -1651,12 +1674,24 @@ function bindReplyImages(node) {
       if (event.key === "Enter" || event.key === " ") { event.preventDefault(); img.click(); }
     });
     img.addEventListener("error", () => {
-      const fallback = el("code", "md-img-error", img.dataset.path);
+      const fallback = el("button", "md-img-error");
+      fallback.append(el("code", "", img.dataset.path));
+      fallback.type = "button";
+      fallback.title = "Retry image · " + img.dataset.path;
+      fallback.dataset.file = img.dataset.path;
       fallback.dataset.path = img.dataset.path;
       fallback.dataset.alt = img.alt;
       img.replaceWith(fallback);
     }, { once: true });
-    img.src = authURL(`/api/sessions/${view.session}/file?path=${encodeURIComponent(img.dataset.path)}`);
+    const path = encodeURIComponent(img.dataset.path);
+    if (/\.svg(?:#.*)?$/i.test(img.dataset.path)) {
+      img.dataset.loading = "";
+      api(`/api/sessions/${view.session}/file-preview?path=${path}`).then((data) => {
+        delete img.dataset.loading;
+        if (data.kind === "text" && /\.svg$/i.test(data.name)) img.src = svgImage(data.text);
+        else img.dispatchEvent(new Event("error"));
+      }).catch(() => img.dispatchEvent(new Event("error")));
+    } else img.src = authURL(`/api/sessions/${view.session}/file?path=${path}`);
   }
 }
 
@@ -2273,7 +2308,7 @@ function renderMarkdown(node, text) {
   });
   const images = new Map();
   const imageKey = (img) => JSON.stringify([img.dataset.path, img.alt ?? img.dataset.alt]);
-  for (const img of node.querySelectorAll("img.md-img, code.md-img-error")) {
+  for (const img of node.querySelectorAll("img.md-img, .md-img-error")) {
     const key = imageKey(img), matches = images.get(key) || [];
     matches.push(img);
     images.set(key, matches);
@@ -2361,6 +2396,7 @@ function previewFile(sid, path) {
   }
   drawerRequest++;
   let tab = fileTabs.find((t) => t.sid === sid && t.path === path);
+  if (tab?.error && !tab.loading) { refreshFile(tab); return; }
   if (!tab) {
     tab = { sid, path, loading: true, source: false, scroll: 0, id: ++fileTabSequence };
     fileTabs.push(tab);
@@ -2379,17 +2415,42 @@ function previewFile(sid, path) {
     if (view.session === sid && view.drawer === "files" && activeFile === tab) drawFilePreview();
   });
 }
+function renderOffice(data) {
+  const content = el("div", "preview-office");
+  content.append(el("p", "lede", "Read only · Document text and tables"));
+  for (const section of data.sections) {
+    if (section.title) content.append(el("h3", "", section.title));
+    if (section.table) {
+      const scroll = el("div", "sheet-scroll");
+      const table = el("table", "data-table");
+      for (const row of section.rows) {
+        const tr = el("tr");
+        tr.append(...row.map((value) => el("td", "", value)));
+        table.append(tr);
+      }
+      scroll.append(table);
+      content.append(scroll);
+    } else {
+      for (const [line] of section.rows) content.append(el("p", "document-line", line));
+    }
+  }
+  if (data.cut) content.append(el("p", "lede", "Only part of this document is shown."));
+  return content;
+}
 function drawFilePreview() {
   const tab = activeFile;
   if (!tab || tab.sid !== view.session) return;
   // A document-looking symlink can resolve to an image; the server's classification takes precedence.
-  if (tab.data?.kind === "image") {
+  const svg = tab.data?.kind === "text" && /\.svg$/i.test(tab.data.name);
+  if (tab.data?.kind === "image" || svg) {
     fileTabs.splice(fileTabs.indexOf(tab), 1);
     tab.panel?.remove();
     activeFile = fileTabs.filter((t) => t.sid === tab.sid).at(-1) || null;
     if (activeFile) drawFilePreview(); else closeDrawer();
     const { path, name } = tab.data;
-    void showPicture(authURL(`/api/sessions/${tab.sid}/file?path=${encodeURIComponent(path)}`), name, path);
+    const url = svg ? svgImage(tab.data.text)
+      : authURL(`/api/sessions/${tab.sid}/file?path=${encodeURIComponent(path)}`);
+    void showPicture(url, name, path);
     return;
   }
   const focusTabs = $("drawer-tools").contains(document.activeElement);
@@ -2519,6 +2580,8 @@ function drawFilePreview() {
         + `#toolbar=${tab.pdfControls ? 1 : 0}&navpanes=0&pagemode=none&view=FitH`;
       panel.classList.add("pdf-document");
       panel.append(frame);
+    } else if (tab.data.kind === "office") {
+      panel.append(renderOffice(tab.data));
     } else if (tab.data.kind === "csv") {
       const table = el("table", "data-table");
       for (const [i, row] of tab.data.rows.entries()) {
@@ -2533,6 +2596,7 @@ function drawFilePreview() {
       const body = el("div", md && !tab.source ? "say preview-markdown" : "preview-source");
       if (md && !tab.source) {
         body.innerHTML = markdown(tab.data.text);
+        resolveDocumentLinks(body, tab.data.path);
         bindReplyImages(body);
       } else body.innerHTML = codeBlock(tab.data.text, tab.data.name.split(".").pop());
       panel.append(el("p", "lede", `Read only · ${fileSize(tab.data.size)}`), body);
@@ -4101,13 +4165,15 @@ function drawThumbs() {
     chip.title = `${file.name} · ${file.text.length.toLocaleString()} characters, sent with the message`;
     const type = el("span", "attachment-type");
     type.innerHTML = fileIcon(file.name);
-    chip.append(type, el("span", "", file.name),
+    const name = el("span", "file-name", file.name);
+    chip.append(type, name,
                 el("small", "sub", `Contents · ${file.size ? fileSize(file.size) : file.text.length + " chars"}`));
     const remove = el("button", "", "×");
     remove.type = "button";
     remove.setAttribute("aria-label", `Remove ${file.name}`);
     remove.addEventListener("click", () => { view.files.splice(i, 1); drawThumbs(); input.focus(); });
     chip.append(remove);
+    bindAttachment(chip, name, file);
     box.append(chip);
   });
   view.images.forEach((image, i) => {
@@ -4156,6 +4222,61 @@ function drawThumbs() {
 // Local file cards keep paths out of the editable message. Only the path goes to the model, not the thumbnail;
 // images and text keep their existing content-attachment behavior. Shift-drop explicitly inserts editable paths.
 const filePreviews = new WeakMap();
+// Keep only browser File handles picked in this window. Never persist document bytes or request path access.
+const selectedFiles = new WeakMap(), sentDocuments = new Map();
+
+function bindAttachment(card, label, file) {
+  label.tabIndex = 0;
+  label.setAttribute("role", "button");
+  label.setAttribute("aria-label", "Preview " + file.name);
+  label.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    event.stopPropagation();
+    void openAttachment(file);
+  });
+  card.addEventListener("click", (event) => {
+    if (!event.target.closest("button")) void openAttachment(file);
+  });
+}
+
+async function openAttachment(file) {
+  const selected = selectedFiles.get(file), extension = documentType(file.name);
+  if (file.path && !(selected && extension)) {
+    if (view.session) previewFile(view.session, file.path);
+    else toast("Open a session or reattach this file to preview it.");
+    return;
+  }
+  let url, closed = false;
+  await openDialog((box, done) => {
+    box.setAttribute("aria-label", file.name);
+    const header = el("div", "attachment-header");
+    header.append(el("h2", "file-name", file.name), previewIcon("close", "Close", () => done(null)));
+    const body = el("div", "attachment-content", "Loading…");
+    box.append(header, body);
+    const load = async () => {
+      if (file.text !== undefined) return el("pre", "", file.text);
+      if (extension === ".pdf") {
+        if (selected.size > 30e6) throw new Error("PDF preview is limited to 30 MB.");
+        if (await selected.slice(0, 5).text() !== "%PDF-") throw new Error("This file does not look like a PDF.");
+        if (closed) return;
+        const frame = el("iframe", "preview-pdf");
+        frame.title = file.name;
+        url = URL.createObjectURL(selected.slice(0, selected.size, "application/pdf"));
+        frame.src = url + "#toolbar=0&navpanes=0&view=FitH";
+        return frame;
+      }
+      if (selected.size > 24e6) throw new Error("Document preview is limited to 24 MB.");
+      const content = await readBase64(selected);
+      if (!closed) return renderOffice(await api("/api/attachment-preview", { extension, content }));
+    };
+    load().then((node) => { if (!closed) body.replaceChildren(node); })
+      .catch((error) => { if (!closed) body.replaceChildren(el("p", "preview-error", error.message)); });
+  }, "attachment-preview");
+  closed = true;
+  if (url) URL.revokeObjectURL(url);
+}
+
 function localFileCard(file, index) {
   const card = el("figure", "file-card");
   card.title = file.path;
@@ -4187,6 +4308,7 @@ function localFileCard(file, index) {
   remove.addEventListener("click", () => { view.files.splice(index, 1); drawThumbs(); input.focus(); });
   caption.append(type, info, remove);
   card.append(preview, caption);
+  bindAttachment(card, info, file);
   return card;
 }
 
@@ -4257,15 +4379,19 @@ function readImage(file, read, budget = imageBudget()) {
   return task;
 }
 
+function readBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1]);
+    reader.onerror = () => reject(new Error("Could not read this file"));
+    reader.readAsDataURL(blob);
+  });
+}
+
 async function imageCopy(file, read, budget) {
   const blob = file.size > budget ? await fitImage(file, budget) : file;
   if (read.cancelled) return;
-  const data = await new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).split(",")[1]);
-    reader.onerror = () => reject(new Error("Could not read this image"));
-    reader.readAsDataURL(blob);
-  });
+  const data = await readBase64(blob);
   if (!read.cancelled) return { name: read.name, size: blob.size, originalSize: file.originalSize || file.size,
                                 mime: blob.type, data, url: URL.createObjectURL(blob) };
 }
@@ -4284,6 +4410,7 @@ function attach(files, asPaths = false) {
       if (path) {
         if (texts.some((f) => f.path === path)) continue;
         const attached = { name: file.name, size: file.size, path };
+        selectedFiles.set(attached, file);
         texts.push(attached);
         if (desktop?.thumbnailFor) {
           // A slow/unavailable system preview must not block sending, move drafts, or resurrect a removed file.
@@ -4558,6 +4685,13 @@ async function send(mode = "steer") {
     const body = { mode, text: withFiles(text, files), images: images.map(({ name, data }) => ({ name, data })) };
     const sentSession = view.session, sentState = view.state;
     const { result } = await api(at("message"), body);
+    for (const file of files) {
+      if (!file.path || !documentType(file.name) || !selectedFiles.has(file)) continue;
+      const key = sentSession + "\n" + file.path;
+      sentDocuments.delete(key);
+      sentDocuments.set(key, file);
+      if (sentDocuments.size > 20) sentDocuments.delete(sentDocuments.keys().next().value);
+    }
     if (view.session !== sentSession) return;
     if (result === "queued") {
       view.sentPics = null;
@@ -5543,10 +5677,18 @@ function drawChanges(preserve = true) {
     const list = el("div", "d-list");
     const diff = el("div", "diff" + (diffPreferences.wrap ? " wrap" : ""));
     diff.innerHTML = diffHtml(data.patch, diffPreferences.split);
+    const files = new Map(data.files.map((f) => [f.path, f]));
     diff.querySelectorAll(".d-file").forEach((n) => {
       n.open = !folded.has(n.dataset.path);
       n.querySelector(".d-body").scrollLeft = horizontal.get(n.dataset.path) || 0;
       const tools = el("div", "d-tools");
+      const file = files.get(n.dataset.path);
+      if (file && file.status !== "D") {
+        const preview = el("button", "quiet preview-change", commit ? "Preview current file" : "Preview");
+        preview.type = "button";
+        preview.dataset.file = file.path;
+        tools.append(preview);
+      }
       if (window.freehandWorkbench) {
         const comment = el("button", "quiet review-feedback", "Comment / feedback");
         comment.addEventListener("click", () => window.freehandWorkbench.feedback(n.dataset.path));
@@ -5576,6 +5718,10 @@ function drawChanges(preserve = true) {
                  el("span", "minus", f.binary ? "bin" : `−${f.deleted}`));
       row.addEventListener("click", () => {
         const target = [...diff.querySelectorAll(".d-file")].find((n) => n.dataset.path === f.path);
+        if (!commit && f.status !== "D" && (!target || f.binary || isBinaryPreview(f.path))) {
+          previewFile(view.session, f.path);
+          return;
+        }
         if (target) { target.open = true; target.scrollIntoView({ block: "start" }); }
       });
       list.append(row);
@@ -5590,8 +5736,11 @@ function drawChanges(preserve = true) {
       button.addEventListener("click", () => undo());
       summary.append(button);
     }
-    // one file needs no list of files: its diff says which it is
-    body.push(...(data.files.length > 1 ? [summary, list] : [summary]), diff);
+    // A binary change or a clipped patch may have no readable diff to navigate to.
+    const singleText = data.files.length === 1 && !data.files[0].binary && diff.querySelector(".d-file");
+    body.push(summary);
+    if (!singleText) body.push(list);
+    body.push(diff);
     if (data.cut) body.push(el("p", "lede", "The diff is long; only its beginning is shown."));
   }
   const tools = [];

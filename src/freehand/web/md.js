@@ -808,22 +808,23 @@ function inline(source) {
   s = esc(s);
   const links = [];
   const hold = (html) => { links.push(html); return `\u0001${links.length - 1}\u0001`; };
-  // an image of the machine's own (a path) is shown, fetched through the session; one on the web stays a link
-  s = s.replace(/!\[([^\]\n]*)\]\(([^\s)]+)\)/g, (_, alt, src) => hold(/^https?:\/\//.test(src)
-    ? webLink(src, alt || src)
-    : /^[/\\]{2}/.test(src) ? alt
-    : `<img class="md-img" alt="${alt}" data-path="${src}">`));
-  // an address may hold parentheses of its own (Wikipedia's do): a pair inside it is part of it
+  // Images and ordinary links share the same destination syntax. Native paths can contain spaces and parentheses.
   const link = (href, text) => hold(webLink(href, text));
-  const destination = new RegExp(/\[([^\]\n]+)\]\([ \t]*/.source
-    + /(&lt;[^\n]*?&gt;|(?:[^\s()\u0000-\u0003]|\([^\s()\u0000-\u0003]*\))+)/.source
-    + /(?:\s+&quot;[^\n]*?&quot;)?[ \t]*\)/.source, "g");
-  s = s.replace(destination, (whole, text, raw) => {
-    const href = raw.startsWith("&lt;") ? raw.slice(4, -4) : raw;
+  const destination = /(!?)\[([^\]\n]*)\]\(((?:[^()\n]|\((?:[^()\n]|\([^()\n]*\))*\))*)\)/g;
+  s = s.replace(destination, (whole, image, text, target) => {
+    const raw = target.trim().replace(/\s+&quot;(?:(?!&quot;).)*&quot;$/, "");
+    const href = raw.startsWith("&lt;") && raw.endsWith("&gt;") ? raw.slice(4, -4) : raw;
     if (!href || /[\u0000-\u0003]/.test(href)) return whole;
-    if (/^https?:\/\//i.test(href)) return link(href, text);
+    if (/^https?:\/\//i.test(href)) return /\s/.test(href) ? whole : link(href, text || href);
     if (/^(?:[a-z][a-z0-9+.-]*:|[?#]|[/\\]{2}|\\)/i.test(href)
-        && !/^file:\/\//i.test(href) && !/^[a-z]:[/\\]/i.test(href)) return whole;
+        && !/^file:\/\//i.test(href) && !/^[a-z]:[/\\]/i.test(href)
+        && !/^[\w.-]+\.\w+(?::\d+){1,2}$/.test(href)) return image ? text : whole;
+    if (image) {
+      // An alt attribute is plain text. Never expand a code or math placeholder into markup inside it.
+      const alt = text.replace(/\u0000(\d+)\u0000/g, (_, i) => codes[i]).replace(/\u0002\d+\u0002/g, "");
+      return hold(`<img class="md-img" alt="${alt}" data-path="${href}">`);
+    }
+    if (!text) return whole;
     return hold(`<span class="file-link"><button type="button" class="file-open" data-file="${href}"`
       + ` title="Preview ${href}">${fileIcon(href)}${text}</button>`
       + `<button type="button" class="file-more" data-file="${href}"`

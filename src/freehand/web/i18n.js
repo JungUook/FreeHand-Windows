@@ -111,6 +111,10 @@
     "Local session estimates, not a provider bill or remaining subscription quota.":
       "本机会话的估算用量，不是服务商账单或订阅剩余额度。",
     "Read only · first 1,000 rows / 100 columns": "只读预览 · 最多显示 1,000 行、100 列",
+    "Read only · Document text and tables": "只读预览 · 文本和表格",
+    "Only part of this document is shown.": "此处仅显示部分文档内容。",
+    "Retry image": "重试加载图片", "Retry": "重试",
+    "Preview current file": "预览当前文件",
     "Some models have unknown pricing; totals are incomplete.": "部分模型价格未知，总额不完整。",
     "Sent while the model worked": "在模型工作时发送",
     "Send": "发送",
@@ -529,6 +533,7 @@
   // the conversation itself is never translated, only the chrome around it (the welcome page, the folded work's
   // summaries, the footers of replies)
   const excluded = "#log .say,#log .you,#log .step,code,pre,.math,textarea,.file-name,.commit-row,"
+    + ".preview-markdown,.document-line,.preview-office h3,.data-table,"
     + ".palette-option,#title,.terminal-screen,.d-body,.diagnostic,.model-status,#next-question-text,.raw";
   const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
     + "#log details.work > summary,#log .turn > summary,#log .retry-status,#log .transport-warning,"
