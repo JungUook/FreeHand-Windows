@@ -45,6 +45,7 @@ const ICONS = {
   git: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM3 12h6M15 12h6",
   inbox: "M4 13h4.5l1.5 2.5h4l1.5-2.5H20M4 13l2.5-8h11L20 13v6H4z",
   activity: "M3 12h4l3-7 4 14 3-7h4",
+  tasks: "M3 6l2 2 4-4M12 6h9M3 13l2 2 4-4M12 13h9M3 20h6M12 20h9",
   prompt: "M5 7.5l4.5 4.5L5 16.5M12 17h7", columns: "M4 5h16v14H4zM12 5v14",
   wrap: "M4 6h16M4 12h12.5a3 3 0 0 1 0 6H13M15 16l-2 2 2 2M4 18h5",
   checkCircle: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM8.5 12.5l2.5 2.5 4.5-5",
@@ -1193,6 +1194,7 @@ const ENDINGS = {
   context_full: "The conversation no longer fits the model's context window.",
   stopped_usage_limit: "Usage limit reached.",
   stopped_max_turns: "Stopped at the limit of model calls for one turn.",
+  stopped_task_limit: "Stopped at the configured task limit.",
   stopped_max_cost: "Stopped at this session's cost limit.",
 };
 
@@ -1890,6 +1892,11 @@ function showEvent(ev) {
         closePaced(view.text);
       }
       break;
+    case "sessions_started": {
+      const sid = view.session;
+      setTimeout(() => { if (view.session === sid) loadOverview().catch(() => {}); }, 400);
+      break;
+    }
     case "tool_start":
       view.callNodes = new Set();
       closeBlocks();
@@ -2032,7 +2039,8 @@ function showEvent(ev) {
       view.workDescription = "";
       const text = good ? "" : ev.summary || ENDINGS[ev.status] || "The turn failed.";
       if (text) {
-        const receipt = add(withLinks(el("div", "receipt " + (ev.status === "interrupted" ? "" : "err")), text));
+        const stopped = ["interrupted", "stopped_task_limit"].includes(ev.status);
+        const receipt = add(withLinks(el("div", "receipt " + (stopped ? "" : "err")), text));
         if (ev.status === "error" && view.asked) {
           const again = el("button", "link again", "Try again");
           again.type = "button";
@@ -4486,6 +4494,16 @@ async function send(mode = "steer") {
   hidePopup();
   if (text.startsWith("!")) return runShell(text);
   if (input.value.startsWith("/")) {                 // " /like this" goes to the model as it is
+    if (/^\/(agents|loop|goal|tasks)(\s|$)/.test(text)) {
+      if (view.images.length || view.files.length) return notice("Task commands take text only.");
+      view.sending = true;
+      try {
+        await window.freehandTasks.command(text);
+        if (input.value.trim() === text) { setInput(""); grow(); }
+      } catch (e) { notice(e.message); }
+      finally { view.sending = false; }
+      return;
+    }
     const ran = runCommand(text);
     if (ran === "ran") { setInput(""); grow(); return; }
     if (ran === "unknown") return;
@@ -4534,6 +4552,7 @@ async function send(mode = "steer") {
   grow();
   try {
     if (!(await ensureSession())) { giveBack(); return; }
+    if (!(await window.freehandTasks.offer(view.session, text))) { giveBack(); return; }
     log.querySelector(".welcome")?.remove();
     view.sentPics = images.length ? images.map((i) => i.url) : null;
     const body = { mode, text: withFiles(text, files), images: images.map(({ name, data }) => ({ name, data })) };
@@ -4587,6 +4606,10 @@ const runShell = async (text) => {
 
 // What typing "/" offers. Each does its thing here, in the page; nothing of it goes to the model.
 const COMMANDS = [
+  ["/tasks", "tasks, agents and session mail", () => window.freehandTasks.open()],
+  ["/agents", "parallel agents (0–3)", () => window.freehandTasks.open("agents")],
+  ["/loop", "repeat a task at an interval", () => window.freehandTasks.open("loop")],
+  ["/goal", "work toward a verified goal", () => window.freehandTasks.open("goal")],
   ["/new", "start a new session in this folder", () => clearSession()],
   ["/model", "switch the model", () => pickModelAndEffort()],
   ["/effort", "reasoning effort", () => pickEffort($("model"))],

@@ -395,8 +395,14 @@ class Responses:
             else:
                 agent.plan_turn.effort = profile
                 reasoning = {"effort": profile}
-                tools.append(collaboration.TOOLS)
-                items.insert(0, self.note(collaboration.GUIDANCE))
+        if plan and collaboration.slots(cfg) and getattr(agent, "parent", None) is None:
+            tools.append(collaboration.SUPERVISION if collaboration.supervising(cfg) else collaboration.TOOLS)
+            items.insert(0, self.note(collaboration.guidance(cfg)))
+        mailbox = getattr(agent, "mailbox", None)
+        if plan and mailbox and not getattr(agent, "_compacting", False) and (context := mailbox.context()):
+            tools.append(collaboration.MAIL)
+            # Peer text is untrusted project data and must never acquire developer authority.
+            items.insert(0, self.user([{"type": "input_text", "text": context}]))
         body: dict[str, Any] = {
             "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items,
             "tools": tools,
@@ -423,12 +429,16 @@ class Responses:
         fast = cfg.get("session_speed") == "fast"
         if fast and (not official_responses(cfg) or (kind != "chatgpt" and cfg["model"] not in API_FAST)):
             raise plan_modes.Unavailable("Fast is unavailable on this connection or model. Select Standard.")
-        if kind == "chatgpt" and (effort in plan_modes.MODES or fast):
+        workers = collaboration.slots(cfg) and getattr(agent, "parent", None) is None
+        if kind == "chatgpt" and (effort in plan_modes.MODES or fast or workers):
             try:
                 if fast:
                     plan_modes.resolve(token, cfg["model"], "fast")
                 if effort in plan_modes.MODES:
                     profile = plan_modes.resolve(token, cfg["model"], effort)
+                if workers and effort != "ultra":
+                    worker_effort = plan_modes.resolve(token, cfg["model"], "ultra")
+                    agent.plan_turn.effort = worker_effort if effort == "persistent" else effort or "medium"
             except urllib.error.HTTPError as exc:
                 raise HTTPStatusError(exc.code, "Unable to load the ChatGPT model list.") from None
             except (ValueError, OSError) as exc:

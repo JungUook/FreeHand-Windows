@@ -41,7 +41,7 @@ from rich.table import Table
 from rich.text import Text
 
 from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, session,
-                      style, tui, usercommands)
+                      cycles, style, tui, usercommands)
 from freehand.runtime import auth, providers, shellenv
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
@@ -69,6 +69,9 @@ COMMAND_GROUPS = [
     ("Model", {
         "/model": "switch the model",
         "/effort": "reasoning effort, among those the model takes",
+        "/agents": "set parallel agents (0–3) or supervise three saved sessions (supervisor)",
+        "/goal": "work toward a goal and verify it in a later turn",
+        "/loop": "repeat a task, e.g. /loop 5m check build, or pause, resume, status, stop",
         "/fast": "toggle Fast for this session (on, off, status, reset)",
         "/usage": "this session's tokens and cost (and your ChatGPT plan's page)",
     }),
@@ -1283,7 +1286,7 @@ class Interactive:
     message for its next step; Esc or Ctrl-C stops the turn; Ctrl-D quits when idle."""
 
     BUSY_OK = {"/help", "/status", "/usage", "/thinking", "/theme", "/skills", "/diff", "/copy", "/quit", "/vim",
-               "/mouse"}
+               "/mouse", "/loop"}
 
     def __init__(self, session_dir: Path, cwd: Path, *, console: Console | None = None,
                  pt_input: Any = None, pt_output: Any = None, first: str | None = None,
@@ -1314,6 +1317,8 @@ class Interactive:
         self.pt_input, self.pt_output = pt_input, pt_output
         self.prompt: tui.InputArea | None = None
         self.worker: threading.Thread | None = None
+        self.cycle: cycles.Cycle | None = None
+        self.cycle_reply = ""
         self.busy = False
         self.stopping = False
         self._snapshot_stop = threading.Event()
@@ -1346,6 +1351,7 @@ class Interactive:
     def open(self, session_dir: Path) -> None:
         self.dir = session_dir
         self.agent = Agent(session_dir)
+        self.agent.session_team = session.SessionTeam(session_dir)
         self.agent.log_to_stderr = False
         self.agent.login_hint = "/login"           # a failed sign-in is fixed from here, without leaving
         self.agent.observer = self.observe
@@ -1494,6 +1500,8 @@ class Interactive:
 
     def interrupt(self) -> None:
         if self.busy:
+            if self.cycle:
+                self.cycle.cancel()
             self.stopping = True
             self._snapshot_stop.set()
             self.refresh()
@@ -1817,6 +1825,10 @@ class Interactive:
                 where = f": {exc.filename}" if exc.filename else ""
                 self.say(f"{cmd} failed, {exc.strerror or exc}{where}", "err")
                 return None
+        if self.cycle:
+            self.prefill = text
+            self.say("Use /loop stop before sending a new task.", "warn")
+            return None
         model_text: str | None = None
         if re.fullmatch(r"/[a-z0-9][a-z0-9_-]*", cmd):
             # a command of your own, a skill by name, /init or /review: its text is the message
@@ -1916,15 +1928,21 @@ class Interactive:
         self.turns_started += 1
         self.turn_t0 = time.time()
         self.renderer.stream_chars = 0
+        cycle = self.cycle
 
         def work() -> None:
             try:
-                message: str | None = text
+                message = cycle.advance() if cycle else text
                 attached = images or []
                 while message:
+                    if cycle:
+                        self.renderer.user(message)
                     if not self.send(message, attached) or self.stopping:
                         break
                     attached = []
+                    if cycle:
+                        message = cycle.advance(self.cycle_reply)
+                        continue
                     with self.queue_lock:
                         leftovers = self.agent.take_inbox()   # sent after the model's last step: the next message
                         if leftovers:
@@ -1934,6 +1952,11 @@ class Interactive:
                         self.renderer.user(message)
             finally:
                 with self.queue_lock:
+                    if cycle:
+                        cycle.finish()
+                        self.cycle = None
+                        self.cycle_reply = ""
+                        self.say(cycle.reason, "dim")
                     self.return_pending()
                     self.stopping = False
                     self.renderer.close_line()
@@ -2045,6 +2068,8 @@ class Interactive:
 
         try:
             status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+            if self.cycle:
+                self.cycle_reply = summary
         except (Cancelled, KeyboardInterrupt):
             stop.set()
             self.agent.tools_gate = None
@@ -2094,7 +2119,7 @@ class Interactive:
             self.renderer.close_turn(Text(f"{status}: {summary}", style="err"))
         else:
             self.renderer.close_turn(Text.assemble(("✓ ", "ok"), (f"Worked for {tui.duration(elapsed)}", "dim")))
-            if not getattr(self, "titling", False) and session.auto_titles():
+            if not self.cycle and not getattr(self, "titling", False) and session.auto_titles():
                 self.titling = True                       # one try per session opened: a failed one is not repeated
                 threading.Thread(target=session.auto_title, args=(self.dir,), name="freehand-title", daemon=True).start()
         self.notify(elapsed, status)
@@ -2517,6 +2542,39 @@ class Interactive:
             self.say({"fast": "Fast requested for this session. Usage may increase.",
                       "standard": "Standard speed for this session.",
                       "inherit": "Restored the saved processing tier."}[speed])
+        elif cmd == "/agents":
+            if not arg:
+                from freehand.runtime import collaboration
+                self.say("Supervisor · three saved sessions" if collaboration.supervising(self.agent.cfg)
+                         else f"Parallel agents: {collaboration.slots(self.agent.cfg)}")
+            elif arg not in ("0", "1", "2", "3", "supervisor"):
+                self.say("Use /agents 0, 1, 2, 3 or supervisor.", "err")
+            elif arg != "0" and not (providers.official_responses(self.agent.cfg) and plan_signs(self.agent.cfg)):
+                self.say("Parallel agents require ChatGPT sign-in.", "err")
+            else:
+                self.set_session_config("agent_slots", arg if arg == "supervisor" else int(arg))
+                self.say(f"Parallel agents: {arg}")
+        elif cmd in ("/loop", "/goal"):
+            if cmd == "/loop" and arg in ("stop", "pause", "resume", "status"):
+                if not self.cycle:
+                    self.say("No active loop.", "dim")
+                elif arg == "stop":
+                    self.interrupt()
+                elif arg == "status":
+                    self.say(json.dumps(self.cycle.snapshot()))
+                else:
+                    self.cycle.pause(arg == "pause")
+                    self.say("Loop paused." if arg == "pause" else "Loop resumed.")
+            elif self.busy or session.credentials_problem(self.agent.cfg):
+                self.say("Finish the current task and check your sign-in first.", "err")
+            else:
+                try:
+                    cycle = cycles.Cycle(cycles.command(cmd[1:], arg))
+                    cycle.bind(self)
+                    self.cycle = cycle
+                    self.start_turn(cycle.text)
+                except ValueError as exc:
+                    self.say(str(exc), "err")
         elif cmd == "/effort":
             offered = session.model_efforts(self.agent.cfg)
             model = self.agent.cfg.get("model")

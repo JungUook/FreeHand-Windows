@@ -19,7 +19,7 @@ from typing import Any, Iterator
 from freehand.runtime import filelock as fcntl
 
 from freehand import modelmetadata, safepath
-from freehand.runtime import auth, imagefiles, providers, shellenv
+from freehand.runtime import auth, collaboration, imagefiles, providers, shellenv
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
@@ -825,6 +825,97 @@ def locked(d: Path) -> Iterator[None]:
             raise RuntimeError("the model is working in that session in another Freehand; stop it there "
                                "first") from None
         yield
+
+
+class SessionTeam:
+    """The supervisor owns three ordinary interactive sessions. Only their IDs live in the parent."""
+
+    def __init__(self, parent: Path) -> None:
+        self.parent = parent
+        self.index = parent / ".state" / "supervisor.json"
+
+    def _children(self) -> list[Path | None]:
+        try:
+            ids = json.loads(fcntl.read_text(self.index))
+        except FileNotFoundError:
+            return [None] * collaboration.LIMIT
+        if (not isinstance(ids, list) or len(ids) != collaboration.LIMIT
+                or any(not isinstance(s, str) or not re.fullmatch(r"\d{8}-\d{6}-[a-f0-9]{6}", s) for s in ids)
+                or len(set(ids)) != len(ids)):
+            raise ValueError("Invalid supervisor session list.")
+        children: list[Path | None] = []
+        parent = info(self.parent)
+        for i, sid in enumerate(ids):
+            d = sessions_dir() / sid
+            if not d.exists():
+                children.append(None)
+                continue
+            safepath.check_within(sessions_dir(), d / "session.json")
+            row = info(d)
+            if (row.get("id") != sid or row.get("parent_session") != self.parent.name
+                    or row.get("worker_index") != i or row.get("cwd") != parent["cwd"]
+                    or project_path(row) != project_path(parent)):
+                raise ValueError("A saved session no longer belongs to this supervisor and project.")
+            children.append(d)
+        return children
+
+    def prepare(self, root: Any, briefs: list[str]) -> list[Path]:
+        if root.h != self.parent or self.parent.parent != sessions_dir():
+            raise ValueError("A supervisor needs a managed session.")
+        parent = info(self.parent)
+        cwd = Path(parent["cwd"])
+        saved = json.loads(fcntl.read_text(self.parent / "config.json"))
+        saved.update(agent_slots=0, reasoning_effort=root.plan_turn.effort, auth="chatgpt")
+        children = self._children()
+        for d in children:
+            if d:
+                with locked(d):
+                    if info(d).get("archived"):
+                        raise ValueError("Unarchive the saved worker before assigning another task.")
+                    cfg = json.loads(fcntl.read_text(d / "config.json"))
+                    if (not providers.official_responses(cfg) or cfg.get("auth") != "chatgpt"
+                            or cfg.get("workdir") != saved.get("workdir")):
+                        raise ValueError("A worker has changed connection or working directory.")
+        paths = []
+        for i, d in enumerate(children):
+            if not d:
+                project = project_path(parent)
+                tree = dict(parent["worktree"], project=project) if parent.get("worktree") else None
+                d = create(cwd, interactive=True, project=project is not None, worktree=tree, web=True, overrides=saved)
+                row = json.loads(fcntl.read_text(d / "session.json"))
+                role = clip_title(briefs[i].splitlines()[0].strip(), 54)
+                row.update(parent_session=self.parent.name, worker_index=i, title=f"[{i + 1}/3] {role}")
+                _atomic_write_json(d / "session.json", row)
+            paths.append(d)
+        if paths != children:
+            _atomic_write_json(self.index, [d.name for d in paths])
+        return paths
+
+    @staticmethod
+    def record(child: Any, text: str) -> None:
+        """Record the assignment under the child's turn lock, like a message entered in the UI."""
+        path = child.h / "messages.json"
+        try:
+            messages = json.loads(fcntl.read_text(path))
+        except FileNotFoundError:
+            messages = []
+        messages.append({"items": len(child.items), "commit": None, "time": time.time(),
+                         "text": text.split("\n</context>\n\n", 1)[-1][:4000]})
+        _atomic_write_json(path, messages)
+
+    def saved(self) -> list[dict[str, Any]]:
+        try:
+            workers = []
+            for name, d in zip(collaboration.BRIEFS, self._children()):
+                if d:
+                    row = info(d)
+                    meta = row.get("meta", {})
+                    workers.append({"name": name, "session": d.name, "title": row.get("title"),
+                                    "state": "archived" if row.get("archived") else "saved",
+                                    "calls": meta.get("model_calls", 0), "tokens": meta.get("output_tokens", 0)})
+            return workers
+        except (OSError, ValueError, KeyError):
+            return []
 
 
 def trash(d: Path) -> Path:

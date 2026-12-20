@@ -48,8 +48,8 @@ def press_enter(page):
 
 
 def assert_header_icons(page, supported):
-    selectors = ["#window-control", "#more", ".workspace-menu", ".panel-toggle"]
-    expected = selectors if supported else selectors[1:]
+    selectors = ["#tasks", "#window-control", "#more", ".workspace-menu", ".panel-toggle"]
+    expected = selectors if supported else [s for s in selectors if s != "#window-control"]
     layout = page.eval("""(selectors => {
       const buttons = [...document.querySelectorAll('.head-tools button')].filter(b => b.checkVisibility());
       const boxes = buttons.map(b => b.getBoundingClientRect());

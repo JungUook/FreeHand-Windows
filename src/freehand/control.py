@@ -19,7 +19,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import attachments, export, hooks, inputs, session, ui
+from freehand import attachments, cycles, export, hooks, inputs, session, ui
 from freehand.history_pages import HistoryIndex, Page, StalePage
 from freehand.runtime import imagefiles
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
@@ -194,6 +194,7 @@ class Controller:
         self.dir, self.cwd = session_dir, cwd
         self.history_index = HistoryIndex(session_dir)
         self.agent = Agent(session_dir)
+        self.agent.session_team = session.SessionTeam(session_dir)
         self.agent.log_to_stderr = False
         self.agent.observer = self.observe
         self.agent.steerable = True                # someone types here: a message can steer a running response
@@ -208,6 +209,9 @@ class Controller:
         self._snapshot_stop = threading.Event()
         self._interrupted_event: dict[str, Any] | None = None
         self.worker: threading.Thread | None = None
+        self.cycle: cycles.Cycle | None = None
+        self.last_cycle: dict[str, Any] | None = None
+        self.cycle_reply = ""
         self.queued: list[str] = []
         self.waiting: list[dict[str, Any]] = []
         self.deferred: list[tuple[str, list[tuple[str, bytes]]]] = []
@@ -292,7 +296,9 @@ class Controller:
         info = session.info(self.dir)
         with self.lock:
             queued, waiting = list(self.queued), list(self.waiting)
+            cycle = self.cycle.snapshot() if self.cycle else self.last_cycle
         return {"id": self.dir.name, "title": info.get("title") or "", "cwd": str(self.cwd), "busy": self.busy,
+                "supervisor": cfg.get("agent_slots") == "supervisor",
                 "project": session.project_path(info), "stopping": self.stopping,
                 "retry": self.retry, "transport_notice": self.transport_notice,
                 "elsewhere": bool(self.elsewhere and not self.busy),
@@ -310,6 +316,7 @@ class Controller:
                 "context_tokens": m.get("last_context_tokens") or 0, "context_window": cfg.get("context_window"),
                 "context_share": ui.context_share(self.agent), "cost": ui.cost_text(self.agent, long=False),
                 "model_calls": m.get("model_calls", 0),
+                "cycle": cycle,
                 "since": self.asked_at if self.busy else self.elsewhere_since if self.elsewhere else None,
                 "steer": bool(hasattr(self.agent.provider, "steerable") and self.agent.provider.steerable(self.agent)),
                 "commands": m.get("bash_calls", 0), "items": len(self.agent.items),
@@ -438,7 +445,9 @@ class Controller:
                 self.emit({"type": "external", "state": self.state(), **page, "done": was and not now})
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
-        if kind == "model_call":
+        if kind == "sessions_started":
+            self.emit({"type": kind, **data})
+        elif kind == "model_call":
             self._said, self._said_at = "", len(self.agent.items)
             self.emit({"type": "model_call", "turn": data.get("turn")})
         elif kind == "stream":
@@ -533,7 +542,11 @@ class Controller:
         threading.Thread(target=read, name="freehand-tail", daemon=True).start()
 
     # ---- turns ---------------------------------------------------------------------------------------------------- #
-    def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer") -> str:
+    def start_cycle(self, cycle: cycles.Cycle) -> str:
+        return self.send(cycle.text, cycle=cycle)
+
+    def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer",
+             *, cycle: cycles.Cycle | None = None) -> str:
         """Start a turn, steer the running one, or defer a separate turn until it finishes.
         Returns "started" or "queued". Raises ControlError when there is nothing to sign a request with."""
         if mode not in ("steer", "queue"):
@@ -543,6 +556,8 @@ class Controller:
             raise ControlError("The message is empty.")
         text = text or "(see the image)"
         with self.lock:
+            if self.closed or self.cycle or (cycle and (self.busy or self.shell_proc is not None)):
+                raise ControlError("Stop the existing task before sending a new message.")
             if self.busy:
                 parts = [image_part(data) for _, data in images or []]
                 attachments = [{"name": name, "picture": export.store_image(self.dir / ".state" / "queue", data).name}
@@ -564,11 +579,15 @@ class Controller:
                 raise ControlError(problem)
             self.invalidate_suggestion()
             self.agent.reset_cancel()
+            if cycle:
+                cycle.bind(self)
+                self.cycle = cycle
             self._snapshot_stop = threading.Event()
             self.stopping = False
             self.busy = True
             self.asked_at = time.time()
-        self.emit({"type": "user", "text": text, "images": len(images or []), "n": len(self.asked())})
+        if not cycle:
+            self.emit({"type": "user", "text": text, "images": len(images or []), "n": len(self.asked())})
         self.worker = threading.Thread(target=self.work, args=(text, images or []), name="freehand-turn", daemon=True)
         self.worker.start()
         return "started"
@@ -624,11 +643,17 @@ class Controller:
         return [e for e in export.timeline(self.dir) if e["kind"] == "user" and not e.get("queued")]
 
     def work(self, text: str, images: list[tuple[str, bytes]]) -> None:
+        cycle = self.cycle
         try:
-            message: str | None = text
+            message = cycle.advance() if cycle else text
             while message:
+                if cycle:
+                    self.emit({"type": "user", "text": message, "images": 0, "n": len(self.asked())})
                 if not self.turn(message, images):
                     break
+                if cycle:
+                    message = cycle.advance(self.cycle_reply)
+                    continue
                 with self.lock:
                     if self.stopping:
                         break
@@ -648,10 +673,19 @@ class Controller:
                                    "pics": [p["image_url"] for p in parts], "n": len(self.asked())})
                     else:
                         break
+        except OSError:
+            if not cycle:
+                raise
+            cycle.reason = "Could not access task files. Check the project and scheduled folder."
         finally:
             if self.tail:
                 self.tail.set()
             with self.lock:
+                if cycle:
+                    cycle.finish()
+                    self.last_cycle = cycle.snapshot()
+                    self.cycle = None
+                    self.cycle_reply = ""
                 self.mine()
                 self.busy = False
                 self.stopping = False
@@ -756,6 +790,8 @@ class Controller:
 
         try:
             status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+            if self.cycle:
+                self.cycle_reply = summary
         except (Cancelled, KeyboardInterrupt):
             stop.set()
             # Keep undo for short interrupted edits, but never let a slow final diff trap Stop.
@@ -785,7 +821,7 @@ class Controller:
                    "elapsed_s": elapsed_s})
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                       "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
-        if status in ("replied", "done") and not self.titling and session.auto_titles():
+        if status in ("replied", "done") and not self.cycle and not self.titling and session.auto_titles():
             self.titling = True                           # one try per session opened: a failed one is not repeated
             threading.Thread(target=self.name, name="freehand-title", daemon=True).start()
         return status in ("replied", "done")
@@ -815,6 +851,8 @@ class Controller:
 
     def interrupt(self) -> None:
         with self.lock:
+            if self.cycle:
+                self.cycle.cancel()
             shell = None if self.shell_proc is None else list(self.shell_proc)
             if self.shell_cancel is not None:
                 self.shell_cancel.set()
@@ -852,6 +890,8 @@ class Controller:
         box: list[Any] = []
         cancel = threading.Event()
         with self.lock:
+            if self.cycle:
+                raise ControlError("Stop the current loop before starting a shell command here.")
             if self.shell_proc is not None:
                 raise ControlError("A shell command is already running. Stop it before starting another.")
             self.invalidate_suggestion()
@@ -1189,6 +1229,11 @@ class Controller:
                     session.validate_speed(self.agent.cfg, model, value)
                 except providers.plan_modes.Unavailable as exc:
                     raise ControlError(str(exc)) from None
+        elif key == "agent_slots":
+            if value != "supervisor" and (type(value) is not int or not 0 <= value <= 3):
+                raise ControlError("Choose 0 to 3 agents or supervisor mode.")
+            if value and not (providers.official_responses(self.agent.cfg) and providers.plan_signs(self.agent.cfg)):
+                raise ControlError("Parallel agents require ChatGPT sign-in.")
         elif key in ("progress_updates", "next_question"):
             if type(value) is not bool:
                 raise ControlError(f"{key} must be true or false.")
@@ -1228,5 +1273,5 @@ class Controller:
         self.mine()                                  # a switch of API is journaled
         if key in ("model", "reasoning_effort"):
             session.save_session_setting(self.agent.cfg, key, value)
-        elif key != "session_speed":
+        elif key not in ("session_speed", "agent_slots"):
             session.save_setting(key, value)

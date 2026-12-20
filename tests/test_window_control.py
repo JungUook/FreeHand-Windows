@@ -223,6 +223,42 @@ def test_window_list_and_task_ownership(monkeypatch):
         service.close()
 
 
+def test_skydive_and_local_control_cannot_start_over_each_other(monkeypatch):
+    from freehand import window_skydive
+
+    started, release = threading.Event(), threading.Event()
+    service = wc.WindowControl()
+    service.targets["test"] = Window()
+
+    def launch():
+        started.set()
+        return release.wait(5)
+
+    monkeypatch.setattr(wc, "SUPPORTED", True)
+    monkeypatch.setattr(window_skydive, "launch", launch)
+    task = service.task = wc.Task(Window())
+    task.state, task.pending = "approval", {"id": "one"}
+    with pytest.raises(wc.WindowError, match="Finish"):
+        service.post("skydive-open", {})
+    assert task.pending == {"id": "one"} and not started.is_set()
+    task.stop()
+    with pytest.raises(wc.WindowError, match="Finish"):
+        service.post("skydive-open", {})
+    task.done.set()
+    worker = threading.Thread(target=service.post, args=("skydive-open", {}), daemon=True)
+    worker.start()
+    try:
+        assert started.wait(2) and service.busy()
+        with pytest.raises(wc.WindowError, match="Finish"):
+            service.post("skydive-open", {})
+        with pytest.raises(wc.WindowError, match="running"):
+            service.post("start", {"window": "test", "goal": "test"})
+    finally:
+        release.set()
+        worker.join(2)
+    assert not service.busy() and service.task is task
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows")
 def test_window_image_has_no_alpha_or_desktop_fallback():
     from freehand.window_native import _png

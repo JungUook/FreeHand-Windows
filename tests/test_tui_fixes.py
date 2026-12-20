@@ -773,6 +773,27 @@ def test_resume_lists_this_folder_then_every_folder_and_renames_and_deletes(tmp_
     assert not theirs.exists() and (session.auth.home() / "trash" / theirs.name).is_dir()
 
 
+def test_terminal_goal_loop_commands_and_stop(tmp_path):
+    srv, drv = started(tmp_path, [[say("one")], [say("GOAL_VERIFIED: checked")], [say("watched")]])
+    try:
+        drv.send("/agents 0\r")
+        said(drv, "Parallel agents: 0")
+        drv.turn("/goal inspect")
+        assert len(srv.requests) == 2
+        drv.send("/loop 1m watch\r")
+        wait_until(lambda: drv.app.cycle and drv.app.cycle.phase == "waiting", what="the loop interval")
+        drv.send("/loop pause\r")
+        wait_until(lambda: drv.app.cycle.paused.is_set(), what="pause")
+        drv.send("/loop resume\r")
+        wait_until(lambda: not drv.app.cycle.paused.is_set(), what="resume")
+        drv.send("/loop stop\r")
+        drv.wait_idle()
+        assert not drv.app.cycle and len(srv.requests) == 3
+        drv.quit()
+    finally:
+        srv.close()
+
+
 def test_commands_of_your_own_are_in_the_menu_and_send_their_text(tmp_path):
     from freehand.runtime import auth
     (auth.home() / "commands").mkdir(parents=True)

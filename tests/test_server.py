@@ -241,6 +241,30 @@ def test_window_control_requires_a_bearer_and_is_disabled_off_windows(client, mo
     assert not client.request("/api/state")[1]["window_control"]
 
 
+def test_skydive_only_accepts_an_authenticated_explicit_open(client, monkeypatch):
+    from freehand import window_control, window_skydive
+
+    calls = []
+    monkeypatch.setattr(window_skydive, "available", lambda: True)
+    monkeypatch.setattr(window_skydive, "launch", lambda: calls.append("open") or True)
+    path = "/api/window-control/skydive-open"
+    monkeypatch.setattr(window_control, "SUPPORTED", False)
+    assert client.request(path, {})[0] == 409
+    monkeypatch.setattr(window_control, "SUPPORTED", True)
+    assert client.request("/api/window-control/skydive-status", {}) == (200, {"available": True})
+    assert client.request(path, {}, token=False)[0] == 403
+    assert client.request(path, {}, {"Origin": "https://example.org"})[0] == 403
+    assert client.request(path)[0] != 200
+    for field in ("window", "goal", "args", "uri"):
+        assert client.request(path, {field: "unused"})[0] == 409
+    assert not calls
+    assert client.request(path, {}) == (200, {"requested": True})
+    assert calls == ["open"] and client.hub.window_control.task is None
+    monkeypatch.setattr(window_skydive, "launch", lambda: False)
+    assert client.request(path, {})[0] == 409
+    assert not client.hub.window_control.busy()
+
+
 def test_model_icons_are_public_but_static_files_still_check_the_host(client):
     with urllib.request.urlopen(f"{client.base}/api/model-icons/anthropic.svg", timeout=20) as icon:
         assert icon.status == 200 and icon.read()

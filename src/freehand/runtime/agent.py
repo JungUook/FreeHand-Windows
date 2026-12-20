@@ -761,6 +761,12 @@ class Agent:
         self._summary_request: Any = None
         self.plan_turn = plan_modes.Turn()
         self.team: collaboration.Team | None = None
+        self.recent_workers: list[dict[str, Any]] = []
+        self.paused = threading.Event()
+        self.run_budget: Any = None
+        self.mailbox: Any = None
+        self.session_team: Any = None
+        self.record_assignment: Any = None
         self.parent: Agent | None = None
         self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
         self._last_wire: dict[str, Any] | None = None  # exact cached prefix, only while running tools
@@ -781,6 +787,8 @@ class Agent:
 
     @property
     def tools(self) -> list[dict[str, Any]]:
+        if collaboration.supervising(self.cfg):
+            return []
         return tool_specs(self.user, interactive=self._interactive)
 
     # ---- files -------------------------------------------------------------------------------------------------- #
@@ -842,6 +850,9 @@ class Agent:
                     pass
 
     def _check_cancel(self) -> None:
+        while self.paused.is_set() or (self.run_budget and self.run_budget.paused.is_set()):
+            if self._cancel.wait(.1):
+                break
         if self._cancel.is_set():
             raise Cancelled()
 
@@ -1200,6 +1211,12 @@ class Agent:
         self._response_started = False
         self._last_transport = "http"
         request = self._summary_request or self
+        if self.run_budget is not None:
+            self.run_budget.reserve()
+        if request is self and (collaboration.slots(self.cfg) or (self.mailbox and self.mailbox.linked())):
+            if kind != "chatgpt" or not _providers.official_responses(self.cfg):
+                raise ModeUnavailable("Linked sessions and parallel agents require ChatGPT sign-in.")
+            self.plan_turn.kind = kind
         tier = _providers.request_tier(request.cfg, kind == "chatgpt")
         persistent = request.cfg.get("reasoning_effort") == "persistent"
         if request.cfg.get("reasoning_effort") in plan_modes.MODES:
@@ -1466,6 +1483,8 @@ class Agent:
         cached = int(((u.get("input_tokens_details") or {}).get("cached_tokens")) or 0)
         written = int(((u.get("input_tokens_details") or {}).get("cache_write_tokens")) or 0)
         out = int(u.get("output_tokens") or 0)
+        if self.run_budget:
+            self.run_budget.account(inp + out)
         reasoning = int(((u.get("output_tokens_details") or {}).get("reasoning_tokens")) or 0)
         priced = str(self.cfg.get("model"))
         rate = self._rates(inp)
@@ -1578,7 +1597,7 @@ class Agent:
                             "instructions", "max_tokens", "max_completion_tokens", "max_output_tokens",
                             "response_format", "text"):
                     extra.pop(key, None)
-                request.cfg = {**original_cfg, "max_output_tokens": cap, "mid_turn_steering": "off",
+                request.cfg = {**original_cfg, "max_output_tokens": cap, "mid_turn_steering": "off", "agent_slots": 0,
                                "parallel_tool_calls": True, "request_extra": extra}
                 if request.cfg.get("reasoning_effort") in plan_modes.MODES:
                     # A summary has no tools and must not start another task.
@@ -1733,7 +1752,8 @@ class Agent:
 
     def _wait_command(self, p: subprocess.Popen, timeout: int) -> int:
         deadline = time.monotonic() + timeout
-        interval = self.cfg.get("cache_keepalive_s")
+        # A scheduled task's call budget covers the whole team. Do not start extra cache-warming requests.
+        interval = None if self.run_budget else self.cfg.get("cache_keepalive_s")
         if not self._last_wire or type(interval) not in (int, float) or not 0 < interval < 300:
             return _shellenv.wait(p, timeout)
         rates = self._rates(self.meta["last_context_tokens"])
@@ -1901,6 +1921,8 @@ class Agent:
                 self._check_cancel()
                 self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
                 self.flush_notes()
+                if self.record_assignment:
+                    self.record_assignment(self, text)
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
                 self.journal("user", text=text, images=len(images or []))
                 self.meta["status"] = "running"
@@ -1938,10 +1960,13 @@ class Agent:
         condition is reached."""
         self.plan_turn = plan_modes.Turn()
         try:
+            if collaboration.supervising(self.cfg) and not self.session_team:
+                return "error", "Supervisor mode needs an interactive FreeHand session."
             return self._run_turn(interactive)
         finally:
             if self.team is not None:
                 self.team.shutdown()
+                self.recent_workers = [w.snapshot() for w in self.team.workers.values()]
                 self.team = None
                 self.save_meta()
 
@@ -1957,6 +1982,9 @@ class Agent:
             m = self.meta
             if self.team is not None:
                 self.team.collect()
+            if self.run_budget and (reason := self.run_budget.stop_reason()):
+                self._check_cancel()
+                return "stopped_task_limit", reason
             if m["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
                 return "stopped_max_turns", f"max_turns={self.cfg.get('max_turns')} reached"
             if reason := self._budget_stop():
@@ -1997,6 +2025,8 @@ class Agent:
             except ModelError as exc:
                 # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
                 if isinstance(exc, ModeUnavailable):
+                    if self.run_budget and self.run_budget.reason:
+                        return "stopped_task_limit", self.run_budget.reason
                     return "error", self.failure_text(exc)
                 if exc.code == "reasoning_deadline_exceeded":
                     return "error", "Persistent reasoning reached its 24-hour deadline."
@@ -2084,6 +2114,9 @@ class Agent:
                 return "stopped_refusal", refused
             keep = self.cfg.get("reasoning_effort") == "persistent" or self.cfg.get("keep_reasoning_items", True)
             new_items, calls, reply = self.provider.digest(resp, bool(keep))
+            if (collaboration.supervising(self.cfg) and not calls and resp.get("status") == "completed"
+                    and not (self.team and self.team.assigned)):
+                return "error", "No sessions were assigned. The supervisor cannot perform this task alone."
             if not calls and not reply.strip() and resp.get("status") != "incomplete":
                 # A completed API request can still contain no answer. Retry without adding empty assistant turns
                 # or extra harness notes to the context; the trace and usage keep every attempt.
@@ -2135,17 +2168,26 @@ class Agent:
                              output=str(self.out_path(k)) if name == "bash" and result is None else None)
                 if result is None:
                     try:
-                        if name == "bash":
+                        if self.run_budget and self.run_budget.reason:
+                            result = self.run_budget.reason + " No tool was run."
+                        elif name == "bash" and collaboration.supervising(self.cfg):
+                            result = "Supervisor mode cannot run commands. Delegate with assign_sessions."
+                        elif name == "bash" and self.run_budget and self.run_budget.repeated(self, args):
+                            result = "Repeated command limit reached. No command was run."
+                        elif name == "bash":
                             result = self.tool_bash(args, k)
                         elif (self.plan_turn.kind == "chatgpt" and self.cfg.get("reasoning_effort") == "persistent"
                               and name in ("clock.curr_time", "clock.sleep")):
                             result = self.plan_turn.clock(self, name, args)
-                        elif (self.plan_turn.kind == "chatgpt" and self.cfg.get("reasoning_effort") == "ultra"
+                        elif (self.plan_turn.kind == "chatgpt" and collaboration.slots(self.cfg)
                               and self.parent is None and self.plan_turn.effort
                               and str(name).startswith("freehand_agents.")):
                             if self.team is None:
                                 self.team = collaboration.Team(self)
                             result = self.team.call(name.split(".", 1)[1], args)
+                        elif (self.plan_turn.kind == "chatgpt" and self.mailbox and self.parent is None
+                              and str(name).startswith("freehand_mail.")):
+                            result = self.mailbox.call(name.split(".", 1)[1], args)
                         else:
                             result = f"unknown tool {name}"
                     except Cancelled:
@@ -2153,7 +2195,7 @@ class Agent:
                     except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
                         result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
                         self.journal("tool_error", tool=name, error=result[:3000])
-                if str(name).startswith(("clock.", "freehand_agents.")):
+                if str(name).startswith(("clock.", "freehand_agents.", "freehand_mail.")):
                     self.journal("tool_result", tool=name, text=result[:4000], ok=plan_modes.tool_ok(name, result))
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
                 self.observe("tool_end", name=name, args=args, result=result)

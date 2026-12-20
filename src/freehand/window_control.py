@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import secrets
 import threading
@@ -44,8 +45,32 @@ def validate(args):
 
 
 class Task:
-    def __init__(self, window):
+    def __init__(self, window, engine="codex", options=None):
         self.window = window
+        self.engine = engine
+        if options is None:
+            options = {}
+        if not isinstance(options, dict) or (options and engine != "terra"):
+            raise WindowError("Window loop options require Terra.")
+        limits = {"observers": (0, 3, 0), "interval": (1, 300, 5), "minutes": (1, 30, 3),
+                  "rounds": (1, 120, 20), "calls": (1, 300, 60)}
+        self.loop = options.get("loop", False)
+        if type(self.loop) is not bool or options.keys() - (limits.keys() | {"loop"}):
+            raise WindowError("Invalid Terra options.")
+        for name, (low, high, default) in limits.items():
+            value = options.get(name, default)
+            if type(value) is not int or not low <= value <= high:
+                raise WindowError(f"{name} must be between {low} and {high}.")
+            if not self.loop and name in ("interval", "minutes", "rounds") and value != default:
+                raise WindowError("Enable the Terra loop to change duration and interval.")
+        self.observers = options.get("observers", 0)
+        self.interval = options.get("interval", 5)
+        self.seconds = options.get("minutes", 3) * 60
+        self.max_rounds = options.get("rounds", 20)
+        self.max_calls = options.get("calls", 60)
+        self.calls = self.checks = 0
+        self.sent = set()
+        self.aborts = {}
         self.id = secrets.token_urlsafe(18)
         self.lock = threading.Lock()
         self.cancel = threading.Event()
@@ -64,6 +89,8 @@ class Task:
         with self.lock:
             self.seen = time.monotonic()
             return {"id": self.id, "state": self.state, "model": self.model, "message": self.message,
+                    "loop": self.loop, "calls": self.calls, "max_calls": self.max_calls,
+                    "checks": self.checks, "max_rounds": self.max_rounds, "observers": self.observers,
                     "rounds": self.rounds, "inputs": self.inputs, "retries": self.retries, "pending": self.pending}
 
     def stop(self, reason=""):
@@ -100,13 +127,17 @@ class Task:
             now = time.monotonic()
             if self.window.stop_requested() or self.window.stop_pressed():
                 self.stop("F8 pressed.")
-            elif now - self.started > 180:
-                self.stop("Three-minute control limit reached.")
+            elif now - self.started > self.seconds:
+                self.stop("Window control time limit reached.")
             elif now - self.seen > 15:
                 self.stop("The window control panel disconnected.")
-            elif self.state in ("thinking", "acting") and not self.window.foreground():
+            elif self.state in ("thinking", "acting", "waiting") and not self.window.foreground():
                 self.stop("The selected window lost focus.")
             if self.cancel.is_set():
+                with self.lock:
+                    aborts = list(self.aborts.values())
+                for abort in aborts:
+                    abort()
                 disconnect = self.disconnect
                 if disconnect:
                     disconnect()
@@ -120,14 +151,20 @@ class Task:
             if not self.armed.wait(3):
                 raise WindowError("Could not enable the F8 stop key.")
             self.check()
-            result = window_codex.run(self, goal)
+            if self.engine == "terra":
+                from freehand import window_terra
+                result = window_terra.run(self, goal)
+            else:
+                result = window_codex.run(self, goal)
         except WindowError as exc:
             state, result = "error", str(exc)
         except Exception:  # Raw CLI replies, native errors and image bytes must stay out of diagnostics.
-            state, result = "error", "Window control failed. Check Codex CLI and the selected window."
+            state, result = "error", "Window control failed. Check your connection and the selected window."
         finally:
             with self.lock:
                 self.pending = self.disconnect = None
+                self.sent.clear()
+                self.aborts.clear()
                 self.last = self.preview = None
                 if self.cancel.is_set():
                     self.state = "stopped"
@@ -179,11 +216,11 @@ class Task:
             self.check()
         self.focus()
 
-    def act(self, args):
+    def act(self, args, *, before_input=None):
         self.check()
         self.rounds += 1
-        if self.rounds > 20:
-            raise WindowError("Reached the limit of 20 screen checks. Inspect the result before continuing.")
+        if self.rounds > self.max_rounds:
+            raise WindowError(f"Reached the limit of {self.max_rounds} screen checks. Inspect the result.")
         steps = validate(args)
         self.state = "acting"
         if not steps:
@@ -204,10 +241,18 @@ class Task:
             if before != self.last and (not index or step["action"] in ("click", "scroll")):
                 return self.frame(f"The view changed after {index} steps. Remaining steps skipped. Recheck the image.")
             control, label, safe = self.window.inspect(step)
+            if self.loop:
+                keys = ("action", "x", "y", "dy", "text")
+                signature = (hashlib.sha256(before).digest(), *(step.get(k) for k in keys))
+                if signature in self.sent:
+                    raise WindowError("Repeated input on the same screen blocked. Inspect the window.")
+                self.sent.add(signature)
             if not (safe and step.get("risky") is False and step.get("target", "").strip()):
                 self.confirm(step, label, before)
                 if before != self.window.capture() or self.window.inspect(step)[0] != control:
                     raise WindowError("The view or control changed during approval. Nothing further was sent.")
+            if before_input:
+                before_input()
             self.check()
             self.window.apply(step, control, self.check)
             self.inputs += 1
@@ -220,9 +265,10 @@ class WindowControl:
         self.lock = threading.Lock()
         self.task = None
         self.targets = {}
+        self.launching = False
 
     def busy(self):
-        return bool(self.task and not self.task.done.is_set())
+        return self.launching or bool(self.task and not self.task.done.is_set())
 
     def close(self):
         with self.lock:
@@ -232,21 +278,43 @@ class WindowControl:
     def post(self, action, data):
         if not SUPPORTED:
             raise WindowError("Window control is only available on Windows.")
-        from freehand.window_native import windows
+        if action in ("skydive-status", "skydive-open"):
+            from freehand import window_skydive
+
+            if data != {}:
+                raise WindowError("Skydive does not accept window data or launch parameters.")
+            if action == "skydive-status":
+                return {"available": window_skydive.available()}
+            with self.lock:
+                if self.busy():
+                    raise WindowError("Finish window control before opening Skydive.")
+                self.launching = True
+            try:
+                if not window_skydive.launch():
+                    raise WindowError("Windows could not open Skydive. Check the ChatGPT desktop app.")
+                return {"requested": True}
+            finally:
+                with self.lock:
+                    self.launching = False
 
         with self.lock:
             if action == "windows":
+                from freehand.window_native import windows
+
                 self.targets = {secrets.token_urlsafe(16): w for w in windows()}
                 return {"windows": [{"id": key, "title": w.title} for key, w in self.targets.items()]}
             if action == "start":
                 if self.busy():
                     raise WindowError("Window control is already running.")
+                engine = data.get("engine", "codex")
+                if engine not in ("codex", "terra"):
+                    raise WindowError("Unknown window control engine.")
                 window = self.targets.get(str(data.get("window")))
                 goal = data.get("goal")
                 if not window or not isinstance(goal, str) or not 1 <= len(goal.strip()) <= 3000:
                     raise WindowError("Select a window and enter a goal (up to 3000 characters).")
+                self.task = Task(window, engine, data.get("options"))
                 self.targets.clear()
-                self.task = Task(window)
                 threading.Thread(target=self.task.run, args=(goal.strip(),), daemon=True).start()
             elif not self.task or self.task.id != data.get("id"):
                 raise WindowError("This window control task is no longer current.")

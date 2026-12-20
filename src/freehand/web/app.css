@@ -283,12 +283,54 @@ main { position: relative; display: flex; flex-direction: column; min-width: 0; 
 #head h1.archived::after { content: "archived"; margin-left: 8px; font-size: 11.5px; font-weight: 400;
                            color: var(--faint); border: 1px solid var(--hair); border-radius: 5px; padding: 0 5px; }
 .head-tools { margin-left: auto; display: flex; align-items: center; gap: 4px; flex: none; }
-dialog.window-control { width: min(460px, calc(100vw - 28px)); }
-.window-picker { display: flex; gap: 8px; margin: 16px 0 10px; }
+dialog.tasks { width: min(480px, calc(100vw - 24px)); overflow-y: auto; overflow-wrap: anywhere; }
+#tasks.supervising { color: var(--violet); background: var(--fill); }
+.task-workers .task-line span { flex: 1 1 12em; overflow-wrap: anywhere; }
+.tasks .task-line, .tasks .task-tabs { display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  justify-content: space-between; margin: 8px 0; }
+.tasks h2 { margin: 0; }
+.tasks .task-tabs { gap: 2px; background: var(--fill); padding: 4px; border-radius: 12px; margin: 16px 0; }
+.task-tabs .btn { flex: 1; padding: 7px 5px; font-size: 13px; background: transparent; border: 0; }
+.task-tabs .btn[aria-pressed=true] { background: var(--raised); box-shadow: var(--shadow); color: var(--violet); }
+.task-overview:not(:empty), .task-message { background: var(--fill); padding: 12px; margin: 10px 0;
+  border-radius: 12px; font-size: 13px; line-height: 1.6; }
+.task-overview strong, .task-message small { display: block; }
+.task-overview .btn, .task-message .btn { margin: 6px 4px 0 0; }
+.task-feedback:not(:empty) { margin-top: 14px; color: var(--violet); }
+.tasks p, .terra-options p { color: var(--soft); font-size: 13px; line-height: 1.5; }
+.tasks textarea, .tasks select, .task-field input, .task-field select { width: 100%; margin: 6px 0;
+  color: var(--ink); background: var(--bg); border: 1px solid var(--hair); padding: 8px; border-radius: 8px; }
+.tasks textarea { resize: vertical; min-height: 68px; font: inherit; }
+.task-grid, .terra-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; }
+.task-field { min-width: 0; display: block; font-size: 13px; color: var(--soft); }
+.task-tick { display: flex; gap: 6px; align-items: center; font-size: 13px; margin: 10px 0; }
+dialog .task-tick input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--violet); }
+.terra-options p, .terra-options .task-grid { grid-column: 1/-1; margin: 0 0 6px; }
+dialog.window-control { width: min(478px, calc(100vw - 28px)); overflow-y: auto; }
+dialog.window-control p { line-height: 1.45; }
+.window-engines { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; background: var(--fill);
+                  border-radius: 10px; padding: 3px; margin: 12px 0 6px; }
+.window-engines button { padding: 6px 4px; color: var(--soft); font-size: 13px; font-weight: 500; border-radius: 7px; }
+.window-engines button:hover:enabled { background: var(--hover); }
+.window-engines button[aria-pressed="true"] { background: var(--raised); color: var(--ink);
+                                             box-shadow: 0 1px 3px rgba(0,0,0,.15); }
+.window-picker { display: flex; gap: 8px; margin: 12px 0 2px; }
 .window-picker select { flex: 1; min-width: 0; padding: 6px; border: 1px solid var(--hair);
   background: var(--raised); color: var(--ink); border-radius: 7px; }
 .window-picker option { color: var(--ink); background: var(--raised); }
 .window-control textarea { width: 100%; resize: vertical; }
+.window-control .row { flex-wrap: wrap; }
+.window-control .skydive { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--hair); }
+.skydive-open { display: inline-flex; align-items: center; gap: 5px; color: var(--violet);
+                font-size: 13px; font-weight: 600; text-align: left; }
+.skydive-open .i { width: 14px; height: 14px; }
+.skydive-open:enabled:hover { text-decoration: underline; text-underline-offset: 3px; }
+.skydive-open:disabled { color: var(--soft); opacity: 1; }
+.window-control .skydive-info, .window-control .skydive-status { font-size: 12.5px; margin: 4px 0 0; }
+.window-control .skydive-status { color: var(--soft); font-weight: 500; }
+.window-control .skydive-status:empty { display: none; }
+.skydive-return { margin-top: 12px; }
+dialog.window-control.skydive-handoff::backdrop { background: var(--side, #18181c); transition: none; }
 .window-control strong { display: block; margin-top: 16px; font-size: 14px; }
 .window-control pre { max-height: 24vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
   font: 13px/1.55 var(--mono); padding: 10px; border-radius: 8px; background: var(--codebg); }

@@ -34,7 +34,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from freehand import (__version__, attachments, connections, export, mcp, modelicons, session, ui, usercommands,
+from freehand import (__version__, attachments, connections, export, jobs, mcp, modelicons, session, ui, usercommands,
                       window_control, workbench)
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.html_preview import HTML_FILES, HTMLPreviews
@@ -71,6 +71,7 @@ MAX_LISTED = 60                                   # projects in the sidebar, and
 PICTURE = re.compile(r"\d{4}\.(png|jpg|gif|webp)")    # an image kept with a session (export.store_image)
 # the page's own slash commands: a command file or skill of the same name does not take their place
 PAGE_COMMANDS = ("new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export", "copy", "mcp",
+                 "loop", "goal", "tasks", "agents",
                  "skills", "login", "settings", "help", "pin", "archive")
 SETTINGS = {"show_thinking": (None, "titles", "full", "off"), "web_theme": (None, "system", "light", "dark"),
             "notify": (None, "bell", "system", "off"), "progress_updates": (None, False, True),
@@ -264,6 +265,7 @@ class Hub:
         self.token = secrets.token_urlsafe(24)
         self.tickets: dict[str, tuple[str, float]] = {}
         self.controllers: dict[str, Controller] = {}
+        self.mailroom = jobs.Mailroom()
         self.lock = threading.Lock()
         self._signin_lock = threading.Lock()
         self.signin: dict[str, Any] = {}             # the ChatGPT sign-in under way, if any: its address, how it ended
@@ -336,9 +338,11 @@ class Hub:
         with self.lock:
             if sid not in self.controllers:
                 d = session.sessions_dir() / sid
-                if "/" in sid or sid in (".", "..") or not (d / "session.json").is_file():
+                if (not sid or any(x in sid for x in ("/", "\\", ":")) or sid in (".", "..")
+                        or not (d / "session.json").is_file()):
                     raise ApiError(404, "No such session.")
                 self.controllers[sid] = Controller(d, Path(session.info(d).get("cwd") or self.cwd))
+                self.controllers[sid].agent.mailbox = jobs.Mailbox(self.mailroom, sid)
             return self.controllers[sid]
 
     def listed_sessions(self) -> list[dict[str, Any]]:
@@ -636,6 +640,9 @@ class Hub:
                 raise ApiError(400, str(exc)) from None
         elif service == "chatgpt":
             auth.logout(store)
+            with self.mailroom.lock:
+                self.mailroom.links.clear()
+                self.mailroom.messages.clear()
         else:
             raise ApiError(400, "There is no such credential.")
 
@@ -716,6 +723,7 @@ class Hub:
             except (OSError, RuntimeError) as exc:
                 raise ApiError(409, f"Session not deleted: {exc}") from None
             c.closed = True
+            self.mailroom.remove(sid)
         for terminal in owned:
             self.workbench.terminals.pop(terminal.id, None)
         c.emit({"type": "deleted"})                     # a page open on it elsewhere moves on, and says why
@@ -794,6 +802,7 @@ class Hub:
             self.list_project(cwd, True)              # worked in again: it is a project of the sidebar again
         with self.lock:
             self.controllers[d.name] = Controller(d, Path(session.info(d)["cwd"]))
+            self.controllers[d.name].agent.mailbox = jobs.Mailbox(self.mailroom, d.name)
             return self.controllers[d.name]
 
 
@@ -1250,6 +1259,8 @@ class Handler(BaseHTTPRequestHandler):
             return hub.settings(hub.location(data))
         if len(parts) == 4 and parts[:2] == ["api", "sessions"]:
             c, action = hub.controller(parts[2]), parts[3]
+            if action == "jobs":
+                return jobs.post(hub, c, data)
             if action == "file-action":
                 path = linked_file(c, data.get("path", ""))
                 action = str(data.get("action", ""))

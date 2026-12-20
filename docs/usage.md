@@ -91,6 +91,10 @@ sharing.
 |---|---|
 | `/model`, `/effort`, `/thinking`, `/theme`, `/resume` | arrow-key pickers; `/model` also takes a name it does not list |
 | `/fast` | Toggle Fast for this conversation. `/fast status` checks support. `/fast reset` restores the saved tier. |
+| `/agents` | Set a temporary worker limit with `/agents 0` through `/agents 3`. Works with Persistent. |
+| `/agents supervisor` | Delegate to three saved conversations in parallel. The supervisor cannot run commands. |
+| `/goal` | Work on an objective and check it again in a follow-up turn. Include a measurable success condition. |
+| `/loop` | Run now and repeat after each interval, e.g. `/loop 5m check build`. Use pause, resume, status or stop. |
 | `/theme auto` | follow terminal appearance where supported; run again to recheck the background |
 | `/resume` keys | Ctrl-A every folder's sessions, Ctrl-R rename, Ctrl-D delete (to `~/.freehand/trash`) |
 | `/init`, `/review` | ask the model to write an AGENTS.md for this repository, or to review the uncommitted changes |
@@ -118,6 +122,20 @@ A word after `/` that is no command is not sent to the model: Freehand says so a
 
 A turn longer than 30 seconds rings the terminal bell when it ends; set `"notify": "system"` (macOS notification) or
 `"off"` in `~/.freehand/config.json`.
+
+### Bounded tasks and linked conversations
+
+Select **Tasks** in the browser or desktop app, or use `/tasks`. Set an interval, run count, duration, total model
+calls and an optional token budget. The first limit reached ends the task. The default command runs at most six
+iterations and allows 60 model calls. A goal needs a separate verification turn. The model assesses the evidence.
+Pausing takes effect at the next safe step. It does not suspend a running shell process or extend the deadline.
+Use Stop to cancel active work. Background tasks can continue with the tab closed.
+
+Children share files and budgets. A ChatGPT account and a model that offers Ultra are required for parallel workers.
+Selecting Persistent keeps its clock on the parent. Workers use the model catalog's fixed multi-agent effort.
+Linking two ChatGPT conversations lets them exchange short notes. Each pair requires approval per note unless
+you explicitly enable automatic delivery for that pair. An idle receiver sees delivered notes on its next request.
+Unlink to clear the in-memory mailbox. Previously delivered messages may remain in model context or tool history.
 
 ## What the model is given
 

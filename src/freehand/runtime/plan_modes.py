@@ -123,7 +123,7 @@ CLOCK = {"type": "namespace", "name": "clock", "description": "Read UTC time or 
 def tool_ok(name: str, result: str) -> bool:
     if name.startswith("clock."):
         return result.startswith(("It is ", "Waited ", "Interrupted by "))
-    return name.startswith("freehand_agents.") and result.startswith(("{", "Closed "))
+    return name.startswith(("freehand_agents.", "freehand_mail.")) and result.startswith(("{", "Closed "))
 
 
 def utc(stamp: float) -> str:
