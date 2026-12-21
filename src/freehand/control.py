@@ -497,6 +497,8 @@ class Controller:
             self.emit({"type": kind, **data})
         elif kind == "tier_notice":
             self.emit({"type": kind, "message": data["message"]})
+        elif kind == "speed_report":
+            self.emit({"type": kind, "last_speed": data["last_speed"]})
 
     def follow_output(self) -> None:
         """While a command runs, pass on what it prints. The runtime writes a command's output to a file of its own

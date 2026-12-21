@@ -101,8 +101,10 @@ def test_terminal_fast_is_local_and_can_be_reset(tmp_path, monkeypatch):
     app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, console=Console(file=output))
     app.command("/fast")
     assert "Fast" in ui.footer_parts(app.agent)[0]
+    app.agent.meta["last_speed"] = {"model": MODEL, "requested": "priority", "tier": "default", "plan": True}
     app.command("/fast status")
     assert "Fast on" in output.getvalue() and "supported" in output.getvalue()
+    assert "Sent priority · Returned default · Speed unconfirmed" in output.getvalue()
     app.command("/fast")
     assert providers.request_tier(app.agent.cfg, True) is None
     app.command("/fast reset")
@@ -126,16 +128,22 @@ def test_fast_session_rechecks_before_inference_and_keeps_inherited_tier(tmp_pat
         run.cfg["session_speed"] = speed
         assert run.submit("hello") == ("replied", "ok")
         if speed == "fast":
-            assert run.meta["last_speed"] == {"model": MODEL, "tier": "default"}
+            assert run.meta["last_speed"] == {"model": MODEL, "requested": "priority", "tier": "default", "plan": True}
+        else:
+            assert "last_speed" not in run.meta
     assert sent == ["priority", None, "flex"]
     assert run.cfg["service_tier"] == "flex"
+    rows = (json.loads(line) for line in (run.log_dir / "journal.jsonl").read_text(encoding="utf-8").splitlines())
+    calls = [row for row in rows if row["kind"] == "model_call"]
+    assert [row.get("requested_service_tier") for row in calls] == sent
+    assert [row["service_tier"] for row in calls] == ["default"] * len(sent)
 
 
 @pytest.mark.parametrize("mode", ["persistent", "ultra", "low"])
-def test_fast_is_priority_and_reports_actual_standard_once_per_turn(tmp_path, monkeypatch, mode):
+def test_chatgpt_fast_does_not_infer_standard_from_default(tmp_path, monkeypatch, mode):
     run = runner(tmp_path, mode, service_tier="fast")
     events, sent = [], []
-    run.observer = lambda kind, data: events.append(kind)
+    run.observer = lambda kind, data: events.append((kind, data))
     first = [response(tool("clock", "curr_time", 1))] if mode == "persistent" else []
     first.append(response(say("ok")))
     answers = iter([*first, response(say("again"))])
@@ -147,9 +155,29 @@ def test_fast_is_priority_and_reports_actual_standard_once_per_turn(tmp_path, mo
     monkeypatch.setattr(providers, "_post", post)
     assert run.submit("hello") == ("replied", "ok")
     assert run.submit("hello again") == ("replied", "again")
-    assert events.count("tier_notice") == 1
+    assert not any(kind == "tier_notice" for kind, _ in events)
+    assert [data["last_speed"]["tier"] for kind, data in events if kind == "speed_report"] == ["default", "priority"]
     assert all(body["service_tier"] == "priority" for body in sent)
     assert run.cfg["service_tier"] == "fast"
+
+
+def test_api_key_fast_still_reports_standard_once_per_turn(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "offline")
+    run = agent.Agent(make_session(tmp_path, auth.RESOURCE, auth="api_key", model=MODEL, service_tier="priority"))
+    run.start()
+    events = []
+    run.observer = lambda kind, data: events.append((kind, data))
+    answers = iter([response(call("bash", 1, command="echo ok")), response(say("ok"))])
+
+    def post(agent, url, headers, body, reader):
+        assert body["service_tier"] == "priority"
+        return dict(next(answers), service_tier="default")
+
+    monkeypatch.setattr(providers, "_post", post)
+    assert run.submit("hello") == ("replied", "ok")
+    assert run.meta["last_speed"]["plan"] is False
+    messages = [data["message"] for kind, data in events if kind == "tier_notice"]
+    assert len(messages) == 1 and "Standard processing" in messages[0]
 
 
 def test_plan_tier_stream_rejection_never_retries_or_downgrades(tmp_path, monkeypatch):

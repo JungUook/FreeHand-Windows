@@ -2527,7 +2527,16 @@ class Interactive:
                 self.say(f"Fast {'on' if fast else 'off'} · {support} for {cfg['model']}")
                 last = self.agent.meta.get("last_speed") or {}
                 if last.get("model") == cfg["model"]:
-                    self.say(f"Last Fast request · {last.get('tier') or 'tier not reported'}")
+                    sent = f"Sent {last['requested']}" if last.get("requested") else "Last Fast request"
+                    tier = last.get("tier")
+                    report = f"Returned {tier}" if tier else "Tier not reported"
+                    if tier in ("fast", "priority"):
+                        result = "Fast confirmed"
+                    elif tier == "default" and not last.get("plan", plan_signs(cfg)):
+                        result = "Standard"
+                    else:
+                        result = "Speed unconfirmed"
+                    self.say(f"{sent} · {report} · {result}")
                 return None
             speed = {"": "standard" if fast else "fast", "on": "fast", "off": "standard", "reset": "inherit"}.get(arg)
             if not speed:
@@ -2539,7 +2548,7 @@ class Interactive:
                 self.say(str(exc), "err")
                 return None
             self.set_session_config("session_speed", speed)
-            self.say({"fast": "Fast requested for this session. Usage may increase.",
+            self.say({"fast": "Fast selected for this session. Usage may increase.",
                       "standard": "Standard speed for this session.",
                       "inherit": "Restored the saved processing tier."}[speed])
         elif cmd == "/agents":

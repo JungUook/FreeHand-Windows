@@ -56,6 +56,7 @@ def test_session_fast_picker_and_slash_command(client, chrome_page, monkeypatch,
     assert page.eval("document.querySelector('.speeds').getBoundingClientRect().bottom <= innerHeight")
     page.eval("document.querySelector('[data-speed=on]').click()")
     page.wait_for("Boolean($('model').querySelector('.speed-tag'))")
+    assert page.eval("$('model').querySelector('.speed-tag').textContent") == "Fast selected"
     if not existing:
         assert page.eval("!view.session && view.next.session_speed === 'fast'")
         assert page.eval("ensureSession()")
@@ -83,9 +84,19 @@ def test_session_fast_picker_and_slash_command(client, chrome_page, monkeypatch,
         page.eval("input.value = 'hello'; send()")
         page.wait_for("view.state?.model_calls === 1 && !view.state.busy")
         assert sent == ["priority"]
+        assert page.eval("$('model').querySelector('.speed-tag').textContent") == "Fast requested"
+        assert not page.eval("$('notice').textContent.includes('Standard processing')")
+        assert page.eval("$('model').scrollWidth <= $('model').clientWidth")
         page.eval("$('model').click()")
-        page.wait_for("document.querySelector('.speeds')?.textContent.includes('Last Fast request · Standard')")
+        detail = "Sent priority · ChatGPT returned default · Speed unconfirmed"
+        page.wait_for(f"document.querySelector('.speeds')?.textContent.includes({json.dumps(detail)})")
+        assert page.eval("document.querySelector('.speeds').getBoundingClientRect().bottom <= innerHeight")
         page.eval("closeMenus()")
+        page.eval("input.value = '/fast status'; send()")
+        page.wait_for(f"[...document.querySelectorAll('.toast')].some(t => "
+                      f"t.textContent.includes({json.dumps(detail)}))")
+        assert page.eval("(() => {view.fastModels = null; return speedNow().detail;})()") == detail
+        page.eval("view.fastModels = undefined")
     page.eval("input.value = '/fast'; send()")
     page.wait_for("view.state.speed.mode === 'standard' && !$('model').querySelector('.speed-tag')")
     page.eval("input.value = '/fast on'; send()")
@@ -96,6 +107,29 @@ def test_session_fast_picker_and_slash_command(client, chrome_page, monkeypatch,
     page.eval("chooseModel('custom')")
     page.eval("$('model').click()")
     page.wait_for("document.querySelector('[data-speed=on]')?.disabled")
+    assert not page.exceptions
+
+
+def test_fast_report_updates_during_a_turn_and_respects_pending_choices(client, chrome_page):
+    session.save_setting("auth", "api_key")
+    session.save_setting("model", "gpt-6.3-astra")
+    session.save_setting("service_tier", "priority")
+    sid = wb.create(client)
+    c = client.hub.controller(sid)
+    page = chrome_page
+    start(page, client, sid)
+    page.wait_for("view.stream?.readyState === EventSource.OPEN && sessionReady === null")
+    tag = "$('model').querySelector('.speed-tag')"
+    for tier, expected in [("default", "Fast → Standard"), ("fast", "Fast ✓"), ("auto", "Fast requested"),
+                           (None, "Fast requested"), ("priority", "Fast ✓")]:
+        last = {"model": "gpt-6.3-astra", "requested": "priority", "plan": False, "tier": tier}
+        c.observe("speed_report", {"last_speed": last})
+        page.wait_for(f"view.state.last_speed?.tier === {json.dumps(tier)}")
+        assert page.eval(f"{tag}.textContent") == expected
+    page.eval("view.state.pending = {session_speed:'fast'}; drawModel()")
+    assert page.eval(f"{tag}.textContent") == "Fast next turn"
+    page.eval("view.state.pending = {}; view.state.model = 'other'; drawModel()")
+    assert page.eval(f"{tag}.textContent") == "Fast selected"
     assert not page.exceptions
 
 

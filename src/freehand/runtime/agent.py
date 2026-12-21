@@ -756,6 +756,7 @@ class Agent:
         self._inbox_lock = threading.Lock()
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
+        self._requested_tier: str | None = None
         self._summary = ""                              # the reasoning summary part being streamed
         self._compacting = False
         self._summary_request: Any = None
@@ -1207,6 +1208,7 @@ class Agent:
     def _send_once(self, token: str | None, kind: str) -> dict[str, Any]:
         t1 = now()
         self._req, self._summary = None, ""
+        self._requested_tier = None
         self._pending_summaries = []
         self._response_started = False
         self._last_transport = "http"
@@ -1217,7 +1219,6 @@ class Agent:
             if kind != "chatgpt" or not _providers.official_responses(self.cfg):
                 raise ModeUnavailable("Linked sessions and parallel agents require ChatGPT sign-in.")
             self.plan_turn.kind = kind
-        tier = _providers.request_tier(request.cfg, kind == "chatgpt")
         persistent = request.cfg.get("reasoning_effort") == "persistent"
         if request.cfg.get("reasoning_effort") in plan_modes.MODES:
             if not persistent and kind != "chatgpt":
@@ -1231,7 +1232,7 @@ class Agent:
             self._outcome(False, latency_s=round(now() - t1, 3), error_type=type(exc).__name__,
                           status=getattr(exc, "status", None), code=getattr(exc, "code", None),
                           error=str(getattr(exc, "body", None) or exc))
-            if (kind == "chatgpt" and tier
+            if (kind == "chatgpt" and _providers.request_tier(request.cfg, True)
                     and isinstance(exc, (StreamFailure, _providers.HTTPStatusError))
                     and getattr(exc, "status", 200) in (200, 400, 422)
                     and re.search(r"\bunsupported service_tier\b|\bservice_tier\b.*\bnot supported\b",
@@ -1249,17 +1250,23 @@ class Agent:
             raise
         out["_latency_s"] = now() - t1
         if not self._compacting and self.provider.name == _providers.RESPONSES:
-            if tier in ("fast", "priority"):
+            previous = self.meta.get("last_speed")
+            if self._requested_tier in ("fast", "priority"):
                 actual = out.get("service_tier")
-                self.meta["last_speed"] = {"model": request.cfg["model"],
-                                           "tier": actual if actual in ("fast", "priority", "default") else None}
-                if actual == "default" and not self.plan_turn.fast_notice:
+                self.meta["last_speed"] = {
+                    "model": request.cfg["model"], "requested": self._requested_tier, "plan": kind == "chatgpt",
+                    "tier": actual if actual in _providers.RESPONSE_TIERS else None,
+                }
+                # ChatGPT can report default for both speeds, even in Codex. Keep the raw report visible.
+                if kind != "chatgpt" and actual == "default" and not self.plan_turn.fast_notice:
                     self.plan_turn.fast_notice = True
                     message = "Fast was requested. The service reported Standard processing for this response."
                     self.log(message)
                     self.observe("tier_notice", message=message)
             else:
                 self.meta.pop("last_speed", None)
+            if previous != self.meta.get("last_speed"):
+                self.observe("speed_report", last_speed=self.meta.get("last_speed"))
         self._outcome(True, latency_s=round(out["_latency_s"], 3), status=out.get("status"),
                       output=out.get("output"), usage=out.get("usage"),
                       **{k: out[k] for k in ("incomplete_details", "refusal", "stop_reason") if out.get(k)})
@@ -1466,6 +1473,8 @@ class Agent:
     def sending(self, body: dict[str, Any], key: str, cache_points: list[int] | None = None) -> None:
         """Called by the provider with the request exactly as it is about to go out; `key` names its item list, and
         `cache_points` the items sent with a prompt-cache breakpoint on their last block (Claude)."""
+        tier = body.get("service_tier") if self.provider.name == _providers.RESPONSES else None
+        self._requested_tier = tier if tier in _providers.RESPONSE_TIERS else None
         self._req = self.trace.request(body, key, self.meta["turn"], cache_points)
 
     def _outcome(self, ok: bool, **fields: Any) -> None:
@@ -1527,6 +1536,7 @@ class Agent:
         self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
         self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
+                     **({"requested_service_tier": self._requested_tier} if self._requested_tier else {}),
                      **({"service_tier": resp["service_tier"]} if resp.get("service_tier") else {}),
                      **({"purpose": "compaction"} if self._compacting else {}),
                      status=resp.get("status"), input_tokens=inp, cached_tokens=cached,

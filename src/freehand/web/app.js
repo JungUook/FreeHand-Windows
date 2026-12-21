@@ -2043,6 +2043,12 @@ function showEvent(ev) {
     case "tier_notice":
       if (!view.replaying) notice(ev.message);
       break;
+    case "speed_report":
+      if (view.state && !view.replaying) {
+        view.state.last_speed = ev.last_speed;
+        drawModel();
+      }
+      break;
     case "transport_fallback":
       rollbackCall();
       transportNotice(ev);
@@ -3089,7 +3095,7 @@ function drawModel() {
   }
   const speed = speedNow();
   if (speed?.fast) {
-    const tag = el("span", "speed-tag", "Fast");
+    const tag = el("span", "speed-tag", speed.tag);
     tag.title = speed.detail;
     chip.append(tag);
   }
@@ -4976,14 +4982,26 @@ function speedNow() {
   const supported = models?.includes(model);
   const fast = mode === "fast" || (mode === "inherit" && ["priority", "fast"].includes(tier));
   const last = view.state?.last_speed;
-  let detail = info.plan ? "Fast supported · More usage" : "Fast listed · May cost more";
-  if (fast && last?.model === model) {
-    const actual = last.tier === "default" ? "Standard" : last.tier ? "Fast" : "tier not reported";
-    detail = `Last Fast request · ${actual}`;
+  let support = info.plan ? "Fast supported · More usage" : "Fast listed · May cost more";
+  if (supported === false) support = info.plan ? "Fast unavailable for this model" : "Fast support unconfirmed";
+  if (supported == null) support = "Fast support not checked";
+  let tag = "Fast selected", detail = support;
+  if (view.state && (next?.session_speed || next?.model)) {
+    tag = "Fast next turn";
+    detail = `Next turn · ${support}`;
+  } else if (fast && last?.model === model) {
+    // The catalog describes what can be requested. Only a completed response can confirm its tier.
+    const plan = last.plan ?? info.plan;
+    const confirmed = ["priority", "fast"].includes(last.tier);
+    const standard = !plan && last.tier === "default";
+    tag = confirmed ? "Fast ✓" : standard ? "Fast → Standard" : "Fast requested";
+    const sent = last.requested ? `Sent ${last.requested}` : "Last Fast request";
+    const report = last.tier ? `${plan ? "ChatGPT" : "Service"} returned ${last.tier}` : "Tier not reported";
+    const result = confirmed ? "Fast confirmed" : standard ? "Standard" : "Speed unconfirmed";
+    detail = `${sent} · ${report} · ${result}`;
+    if (supported === false) detail += ` · ${support}`;
   }
-  if (supported === false) detail = info.plan ? "Fast unavailable for this model" : "Fast support unconfirmed";
-  if (supported == null) detail = "Fast support not checked";
-  return { mode, fast, supported, detail, tier };
+  return { mode, fast, supported, support, tag, detail, tier };
 }
 
 // The session stream can show the new speed before the /config request finishes. Keep writes in selection
@@ -5013,11 +5031,12 @@ const applySpeed = guard(async (arg, current, previous) => {
     view.fastModels = data.speed?.models;
   }
   if (arg === "status") {
-    toast(`Fast ${info.fast ? "on" : "off"} · ${speedNow().detail}`);
+    const currentSpeed = speedNow();
+    toast(`Fast ${currentSpeed.fast ? "on" : "off"} · ${currentSpeed.detail}`);
     return;
   }
   if (typeof speed !== "string") { notice("Use /fast, /fast on, /fast off, /fast status or /fast reset."); return; }
-  if (speed === "fast" && !speedNow()?.supported) { notice(speedNow()?.detail); return; }
+  if (speed === "fast" && !speedNow()?.supported) { notice(speedNow()?.support); return; }
   if (view.session) {
     const sentState = view.state;
     const result = await api(at("config"), { key: "session_speed", value: speed });
@@ -5026,7 +5045,7 @@ const applySpeed = guard(async (arg, current, previous) => {
     if (view.state === sentState) setState(result.state);
     else if (speedNow()?.mode !== speed) return;
   } else chooseNext("session_speed", speed);
-  const label = { fast: "Fast requested", standard: "Standard speed", inherit: "Saved tier restored" }[speed];
+  const label = { fast: "Fast selected", standard: "Standard speed", inherit: "Saved tier restored" }[speed];
   toast(label + (view.state?.busy ? " from the next turn" : " for this session"));
   input.focus();
 }, true);
@@ -5399,7 +5418,7 @@ function pickModelAndEffort() {
     } else {
       const fast = add("on", "Fast", info.fast);
       fast.disabled = !info.supported;
-      fast.title = info.detail;
+      fast.title = info.support;
     }
     const caption = el("div", "speed-caption");
     const title = info.mode === "inherit" && !info.tier ? "Speed · Default" : "Speed";

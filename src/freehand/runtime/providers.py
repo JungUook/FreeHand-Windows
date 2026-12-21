@@ -79,6 +79,8 @@ def supports_persistent(cfg: dict[str, Any], model: str) -> bool:
 # The API key /models response has IDs only. Restrict the shortcut to the published Fast pricing table.
 # https://developers.openai.com/api/docs/pricing (2026-12-14). ChatGPT uses its own authenticated catalog.
 API_FAST = ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna")
+# Limit diagnostics to known tier labels. Compatible services can still accept custom settings.
+RESPONSE_TIERS = ("auto", "default", "flex", "scale", "priority", "fast", "ultrafast")
 
 
 def fast_models(cfg: dict[str, Any], *, check: bool = False) -> list[str] | None:

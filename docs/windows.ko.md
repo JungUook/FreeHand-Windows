@@ -83,8 +83,12 @@ Ultra는 ChatGPT 로그인에서만 사용할 수 있습니다. 모드가 거부
 선택한 속도는 이 대화에만 저장됩니다. 브라우저에서 응답 도중 변경하면 다음 턴부터 적용됩니다.
 새 대화 전체의 기본값은 **Settings → Models**의 연결 고급 설정에서 **Processing tier**로 지정합니다.
 
-Fast를 요청해도 서버가 일반 처리(`default`)를 적용할 수 있습니다. 이 경우 해당 턴에 한 번 안내가 표시됩니다.
-최근 Fast 요청의 실제 처리 등급은 모델 선택창에서 확인할 수 있으며 대화 로그의 `model_call` 항목에도 기록됩니다.
+**Fast selected**는 Fast를 선택한 상태이고 **Fast next turn**은 다음 턴부터 적용된다는 뜻입니다.
+ChatGPT 로그인에서는 Standard와 Fast 모두 `default`가 반환될 수 있습니다. 이때는 **Fast requested**로
+표시하고 다음 요청에서도 Fast 설정을 유지합니다. 서버가 `priority` 또는 `fast`를 반환하면 **Fast ✓**로 표시합니다.
+
+모델 선택창과 `/fast status`에서 최근 Fast 요청값과 응답값을 확인할 수 있습니다. 대화 로그의 `model_call`에는
+요청값이 `requested_service_tier`에, 서버가 알려 준 값이 `service_tier`에 기록됩니다.
 
 ## 작업 관리자와 세션 통신
 

@@ -137,7 +137,9 @@ the browser and terminal. It also accepts `on`, `off`, `status` and `reset`.
 With ChatGPT sign-in, **Check Fast** queries the signed-in account's model catalog when it isn't cached. The
 session verifies support again before sending a Fast request. With an OpenAI API key, the shortcut covers
 models on the [Fast pricing table](https://developers.openai.com/api/docs/pricing). Access may vary by project.
-The picker shows the processing tier returned for the last Fast request when available.
+The picker and `/fast status` show the tier sent and the tier reported for the last Fast request.
+**Fast selected** means the session is set to request Fast. **Fast next turn** means a change is queued.
+**Fast requested** means the response did not confirm Fast. **Fast ✓** means it reported `priority` or `fast`.
 
 In **Settings → Models**, open the connection's advanced settings and select **Processing tier** to set
 `service_tier` for OpenAI Responses. This choice is independent of model and reasoning effort.
@@ -171,12 +173,14 @@ without it or change authentication. The service decides which tier actually pro
   [Responses reference](https://developers.openai.com/api/reference/resources/responses/methods/create) also lists
   `auto`, `default`, `flex`, `scale` and `ultrafast`; access and availability vary. With no tier supplied, OpenAI uses
   project defaults, which may themselves enable Fast mode. Its response can report a different actual tier, for
-  example `default` after a service-side downgrade. Freehand's local token-cost estimates are not a tier-aware bill.
+  example `default` after a service-side downgrade. In that case Freehand shows **Fast → Standard** and a notice
+  once per turn. Freehand's local token-cost estimates are not a tier-aware bill.
 - **ChatGPT sign-in** draws on ChatGPT plan usage through the
   [public Responses endpoint](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations).
-  A model can list Fast and still return `service_tier: default` for a particular call. When this happens,
-  Freehand shows a Standard processing notice once per turn. The local `model_call` journal records the tier
-  when the service reports one. An omitted tier leaves the actual processing speed unknown.
+  ChatGPT can return `service_tier: default` for both Standard and Fast requests in Freehand and Codex.
+  Freehand shows **Speed unconfirmed** for this result. It keeps requesting Fast without resending the response.
+  The local `model_call` journal records known requested tiers in `requested_service_tier` and the service's
+  response in `service_tier` when provided. Neither field measures generation speed.
 - **Compatible Responses services:** support and pricing are defined by that service. Saved tier names not in the
   dropdown are preserved; Freehand does not maintain a model-specific tier allowlist.
 
