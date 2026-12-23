@@ -115,10 +115,12 @@ def test_menu_triggers_toggle_with_real_pointer_and_keyboard_events(client, chro
             assert chrome_page.eval(f"document.querySelector({json.dumps(selector)}).getAttribute('aria-expanded')") \
                 == "false"
         press_enter(chrome_page)
-        chrome_page.wait_for("Boolean(document.querySelector('.pop'))")
+        # Opening a menu defers focus. Let it land before moving back to the trigger for the next Enter.
+        chrome_page.wait_for("Boolean(document.activeElement.closest('.pop'))")
         chrome_page.eval(f"document.querySelector({json.dumps(selector)}).focus()")
         press_enter(chrome_page)
         assert chrome_page.eval("!document.querySelector('.pop')")
+        assert chrome_page.eval(f"document.activeElement === document.querySelector({json.dumps(selector)})")
     click_control(chrome_page, "#more")
     assert chrome_page.eval("[...document.querySelectorAll('.pop button')].map(b => b.textContent)") == [
         "Rename", "Pin to the top", "Mark as unread", "Archive", "More actions…", "Delete"]
