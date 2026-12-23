@@ -13,9 +13,9 @@ quick checks ──┴─► core + browser + runtime/install/dependencies ─�
 | Check | Coverage |
 | --- | --- |
 | Quick checks | Python/JS/workflow syntax, CI contracts, documentation assets, wheel and sdist builds; runs once |
-| Core | Non-browser tests (backend + Node contracts): Linux/macOS × Python 3.10/3.14, 3 parallel shards per runner |
-| Browser | Chrome-required journeys and UI interactions: Linux/macOS × three shards, on Python 3.10 |
-| Runtime / install / dependencies | Python 3.9 imports, installer smoke test, desktop dependency audit/contracts |
+| Core | Backend and Node tests on Linux, macOS and Windows with Python 3.10 and 3.14, three shards each |
+| Browser | Chrome journeys and UI interactions on Linux, macOS and Windows, three shards each on Python 3.10 |
+| Runtime / install / dependencies | Python 3.9 imports, Linux and Windows CLI installs, desktop audit and smoke test |
 | CI result | Always runs; verifies that every applicable job succeeded and writes a readable summary |
 
 Core and browser are disjoint test sets. The default `pytest -q` still runs their union. CI does not retry failed
@@ -23,6 +23,11 @@ tests automatically, turn errors into warnings, or accept a missing browser. JUn
 phases are recorded; a test stalled for two minutes dumps thread stacks. Browser failures also retain screenshots
 and bounded diagnostic state. Artifact names include
 the platform and shard so that results cannot overwrite one another.
+
+Windows runners use the installed Google Chrome. Windows PowerShell installs the checkout twice in temporary
+tool directories with `-NoUpdateShell` and checks the CLI path and version. Both the process PATH and user PATH
+must remain unchanged. The Windows desktop job loads the checkout in an isolated Electron profile and checks
+that the application renders. CI checkout steps discard Git credentials before running project code.
 
 A small allowlist of root documentation and files under `docs/` takes the quick path. A source change mixed with
 docs, an unknown file type, a missing diff base, or any release caller takes the full path. Renaming a source file

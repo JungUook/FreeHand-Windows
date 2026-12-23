@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
@@ -30,8 +31,10 @@ from typing import Any, Callable, Iterator
 
 try:
     from . import filelock as fcntl
+    from .tcp import connect_tcp
 except ImportError:  # standalone benchmark runtime
     import filelock as fcntl
+    from tcp import connect_tcp
 
 try:
     from .. import __version__ as _version
@@ -102,7 +105,8 @@ def home_warning(path: Path) -> str:
     if not name:
         return ""
     issue = "may be writable by other accounts" if access is False else "has unverifiable permissions"
-    return (f"{name} {issue}. Hooks, MCP servers and project trust from config.json are disabled. "
+    return (f"{name} {issue}. Hooks, status commands, MCP servers, instruction fallbacks and project trust "
+            "from config.json are disabled. "
             "Commands requiring pre_bash are blocked. Check permissions with freehand doctor.")
 
 
@@ -160,9 +164,36 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def api_opener(*handlers: Any) -> urllib.request.OpenerDirector:
+def api_opener(*, track: Callable[[Any], Any] | None = None,
+               check_cancel: Callable[[], None] | None = None) -> urllib.request.OpenerDirector:
     """Only the configured endpoint may receive an API request, including its headers and body."""
-    return urllib.request.build_opener(_NoRedirect, *handlers)
+    def create(*args: Any, **kwargs: Any) -> Any:
+        sock = connect_tcp(*args, **kwargs, check_cancel=check_cancel)
+        return track(sock) if track else sock
+
+    class _HTTPConn(http.client.HTTPConnection):
+        def connect(self) -> None:
+            self._create_connection = create
+            super().connect()
+
+    class _HTTPSConn(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            self._create_connection = create
+            super().connect()
+            if track:
+                track(self.sock)
+
+    class _HTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req: urllib.request.Request) -> Any:
+            return self.do_open(_HTTPConn, req)
+
+    class _HTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request) -> Any:
+            # Only the context: Python 3.12 dropped HTTPSHandler._check_hostname and HTTPSConnection's
+            # check_hostname argument (the context carries it), and passing either fails every HTTPS call there.
+            return self.do_open(_HTTPSConn, req, context=self._context)
+
+    return urllib.request.build_opener(_NoRedirect, _HTTPHandler(), _HTTPSHandler())
 
 
 def post_form(url: str, fields: dict[str, str], timeout: float = 60) -> dict[str, Any]:

@@ -25,8 +25,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from freehand import safepath
-from freehand.runtime import shellenv
+from freehand import safepath, session
+from freehand.runtime import auth, filelock, shellenv
 from freehand.runtime.shellenv import git_executable
 
 TIMEOUT_S = 30
@@ -112,6 +112,8 @@ class Snapshots:
     def __init__(self, session_dir: Path, workdir: Path) -> None:
         own = session_dir / "snapshots.git"          # a session from before the shared store keeps its own
         self.git_dir = own if (own / "HEAD").exists() else store_for(workdir)
+        # A background scan may outlive the environment that selected this store.
+        self._private = auth.home().resolve()
         self.index = session_dir / "snapshots.json"
         self.workdir = workdir
         self.disabled: str | None = None
@@ -172,26 +174,21 @@ class Snapshots:
                 return
             self.git_dir.mkdir(parents=True, exist_ok=True)
             with open(self.git_dir / "freehand.lock", "a+") as f:
-                flocked = False
-                try:
-                    from freehand.runtime import filelock as fcntl
-                    while True:
-                        self._check_stop()
-                        try:
-                            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            flocked = True
-                            break
-                        except BlockingIOError:
-                            if time.monotonic() >= deadline:
-                                raise SnapshotError("Timed out waiting for another snapshot.")
-                            time.sleep(.05)
-                except (ImportError, OSError):   # pragma: no cover  (no flock: the thread lock still holds)
-                    pass
+                while True:
+                    self._check_stop()
+                    try:
+                        filelock.flock(f, filelock.LOCK_EX | filelock.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise SnapshotError("Timed out waiting for another snapshot.")
+                        time.sleep(.05)
+                    except OSError as exc:
+                        raise SnapshotError(f"Could not lock the snapshot repository: {exc}") from exc
                 self._held = 1
-                self._flocked = flocked
+                self._flocked = True
                 try:
-                    if flocked:
-                        self._clear_stale_index_lock()
+                    self._clear_stale_index_lock()
                     yield
                 finally:
                     self._held = 0
@@ -286,12 +283,26 @@ class Snapshots:
 
     def entries(self) -> list[dict[str, Any]]:
         try:
-            return json.loads(self.index.read_text(encoding="utf-8"))
+            return json.loads(filelock.read_text(self.index))
         except (FileNotFoundError, ValueError):
             return []
 
+    def has_checkpoint(self, commit: str) -> bool:
+        """Whether *commit* is still one of this session's checkpoints (an undo drops it)."""
+        return any(entry.get("commit") == commit for entry in self.entries())
+
+    # The message record can outlive the checkpoint after an undo. Treating an unknown commit as "restore
+    # everything since it" would bypass the conflict check and overwrite later edits.
+    def _checkpoint_index(self, commit: str, entries: list[dict[str, Any]]) -> int:
+        at = next((i for i, entry in enumerate(entries) if entry.get("commit") == commit), None)
+        if at is None:
+            raise SnapshotError("That file checkpoint is no longer in this session; only the conversation can go back.")
+        return at
+
     def _save(self, entries: list[dict[str, Any]]) -> None:
-        self.index.write_text(json.dumps(entries, indent=1) + "\n", encoding="utf-8")
+        """Through a temporary file: an interrupted write must not leave a truncated index that reads as no
+        checkpoints at all (which silently drops the file history of every turn)."""
+        session._replace_json(self.index, entries)
 
     def _commit(self, message: str) -> str:
         with self._locked():
@@ -302,8 +313,7 @@ class Snapshots:
                 with open(self.git_dir / "info" / "exclude", "a", encoding="utf-8") as f:
                     f.write("\n".join(ALWAYS_LEFT_OUT) + "\n")
                     # A portable data folder inside a project must not snapshot its own object store or credentials.
-                    from freehand.runtime.auth import home
-                    private = home().resolve()
+                    private = self._private
                     if self.workdir.resolve() in private.parents:
                         f.write("/" + _literal(private.relative_to(self.workdir.resolve()).as_posix()) + "/\n")
                 (self.git_dir / "workdir").write_text(str(self.workdir.resolve()) + "\n", encoding="utf-8")
@@ -423,24 +433,35 @@ class Snapshots:
         direct = os.name == "nt" and (bool(excluded) or len(big) >= LARGE_LIST)
         return nested, additions if direct else None
 
-    def checkpoint_async(self, label: str, then: Any, lock: Any = None,
-                         stop: threading.Event | None = None) -> threading.Event:
+    def checkpoint_async(self, label: str, then: Any, lock: Any = None, stop: threading.Event | None = None,
+                         *, after: threading.Event | None = None) -> threading.Event:
         """checkpoint() in a thread of its own, so a turn's first model call does not wait for it; *then* gets the
         commit. The event is set once both are done: the agent runs no command before (Agent.tools_gate)."""
         done = threading.Event()
+        # Reserve before scheduling: a reply can finish even before the worker gets its first timeslice.
+        guard = contextlib.ExitStack()
+        guard.enter_context(session.checkpointing(self.index.parent))
 
         def run() -> None:
-            commit = None
             try:
-                with self.cancellable(stop):
-                    with lock if lock is not None else contextlib.nullcontext():
-                        commit = self.checkpoint(label)
+                with guard:
+                    commit = None
+                    try:
+                        if after is not None:
+                            after.wait()
+                        with self.cancellable(stop):
+                            with lock if lock is not None else contextlib.nullcontext():
+                                commit = self.checkpoint(label)
+                    finally:
+                        then(commit)
             finally:
-                try:
-                    then(commit)
-                finally:
-                    done.set()
-        threading.Thread(target=run, name="freehand-snapshot", daemon=True).start()
+                done.set()
+
+        try:
+            threading.Thread(target=run, name="freehand-snapshot", daemon=True).start()
+        except BaseException:
+            guard.close()
+            raise
         return done
 
     def checkpoint(self, label: str) -> str | None:
@@ -448,7 +469,13 @@ class Snapshots:
         if self._permanent_disabled:
             return None
         try:
-            commit = self._commit(f"before: {label[:200]}")
+            # Keep the shared store locked until its new commit is registered in this session.
+            with self._locked():
+                commit = self._commit(f"before: {label[:200]}")
+                entries = self.entries()
+                entries.append({"commit": commit, "label": label[:200], "time": time.time(),
+                                "owner": self.index.parent.name})
+                self._save(entries)
         except SnapshotTimeout as exc:
             self._consecutive_timeouts += 1
             if self._consecutive_timeouts >= 2:
@@ -457,18 +484,24 @@ class Snapshots:
             else:
                 self.disabled = f"undo is off until the next checkpoint succeeds: {exc}"
             return None
-        except SnapshotError as exc:
+        except (OSError, SnapshotError) as exc:
             self._consecutive_timeouts = 0
             reason = "for this session" if self._permanent_disabled else "until the next checkpoint succeeds"
             self.disabled = f"undo is off {reason}: {exc}"
             return None
         self._consecutive_timeouts = 0
         self.disabled = None
-        entries = self.entries()
-        entries.append({"commit": commit, "label": label[:200], "time": time.time(),
-                        "owner": self.index.parent.name})
-        self._save(entries)
         return commit
+
+    def drop(self, commit: str) -> bool:
+        """Forget one checkpoint, under the lock so a checkpoint another process adds meanwhile is not lost."""
+        with self._locked():
+            entries = self.entries()
+            kept = [entry for entry in entries if entry.get("commit") != commit]
+            if len(kept) == len(entries):
+                return False
+            self._save(kept)
+            return True
 
     def finish(self, commit: str, end: str) -> None:
         """Record the end of a turn, so undo cannot claim later edits as that turn's work."""
@@ -626,11 +659,11 @@ class Snapshots:
     def undo(self, require_end: bool = False,
              force: bool = False) -> tuple[dict[str, Any], list[tuple[str, str]]] | None:
         """Take back the last turn's edits and drop its checkpoint. Returns (checkpoint, changes), or None."""
-        entries = self.entries()
-        if not entries:
-            return None
-        last = entries[-1]
         with self._locked():
+            entries = self.entries()
+            if not entries:
+                return None
+            last = entries[-1]
             planned = self.plan([last])
             if require_end and planned is None:
                 raise SnapshotError("This checkpoint has no recorded turn end. Its authorship cannot be established; "
@@ -644,7 +677,7 @@ class Snapshots:
         whether someone else's change in it is "kept" or in "conflict" with the turns' own edits."""
         with self._locked():
             entries = self.entries()
-            at = next((i for i, e in enumerate(entries) if e["commit"] == commit), len(entries))
+            at = self._checkpoint_index(commit, entries)
             planned = self.plan(entries[at:])
             if planned is None:
                 raise SnapshotError("These checkpoints have no recorded turn end. Use Git to restore reviewed files.")
@@ -673,7 +706,7 @@ class Snapshots:
         were are then in `overwritten` for restore_paths()."""
         with self._locked():
             entries = self.entries()
-            at = next((i for i, e in enumerate(entries) if e["commit"] == commit), len(entries))
+            at = self._checkpoint_index(commit, entries)
             planned = self.plan(entries[at:])
             if require_end and planned is None:
                 raise SnapshotError("These checkpoints have no recorded turn end. Use Git to restore reviewed files.")

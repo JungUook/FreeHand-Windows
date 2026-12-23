@@ -16,6 +16,7 @@ from typing import Callable
 from freehand.runtime import shellenv, winprocess
 
 kernel = ct.WinDLL("kernel32", use_last_error=True)
+PIPE_NOWAIT = 1
 
 
 def _console_api():
@@ -52,6 +53,12 @@ class Process(ct.Structure):
 def check(ok: int) -> None:
     if not ok:
         raise ct.WinError(ct.get_last_error())
+
+
+def nonblocking_input(fd: int) -> None:
+    # Anonymous pipes are byte-mode named pipes on Windows, including before os.set_blocking supported them.
+    handle = wt.HANDLE(msvcrt.get_osfhandle(fd))
+    check(kernel.SetNamedPipeHandleState(handle, ct.byref(wt.DWORD(PIPE_NOWAIT)), None, None))
 
 
 def spawn(exe: str, cwd: Path, env: dict[str, str], console: wt.HANDLE, job: wt.HANDLE) -> wt.HANDLE:
@@ -102,6 +109,7 @@ class Console:
             incoming, self.writer = os.pipe()
             child.callback(os.close, incoming)
             rollback.callback(os.close, self.writer)
+            nonblocking_input(self.writer)
             self.reader, outgoing = os.pipe()
             child.callback(os.close, outgoing)
             rollback.callback(os.close, self.reader)
@@ -142,20 +150,16 @@ class Console:
             if tail := decoder.decode(b"", final=True):
                 append(tail)
 
-    def write(self, text: str) -> None:
-        data = text.replace("\r\n", "\r").replace("\n", "\r").encode()
-        try:
-            with self.lock:
-                if self.writer is None:
-                    raise ValueError("This terminal has closed.")
-                writer = os.dup(self.writer)
-            try:
-                while data:
-                    data = data[os.write(writer, data):]
-            finally:
-                os.close(writer)
-        except OSError:
-            raise ValueError("This terminal has closed.") from None
+    def write(self, data: bytes) -> int:
+        # Never hold the lifecycle lock while waiting for the terminal to consume a paste.
+        with self.lock:
+            if self.writer is None:
+                raise ValueError("This terminal has closed.")
+            writer = wt.HANDLE(msvcrt.get_osfhandle(self.writer))
+            written = wt.DWORD()
+            # A PIPE_NOWAIT write larger than the pipe's quota can accept zero bytes even on an empty pipe.
+            check(kernel.WriteFile(writer, data, min(len(data), 4096), ct.byref(written), None))
+            return written.value
 
     def resize(self, rows: int, cols: int) -> None:
         with self.lock:

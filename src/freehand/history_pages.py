@@ -115,6 +115,18 @@ class HistoryIndex:
         file.seek(record.offset)
         return json.loads(file.read(record.size))
 
+    def asked_count(self) -> int | None:
+        """Reuse an open page's index, including appends and rewinds. Cold callers can scan just user records."""
+        with self.lock:
+            if self.identity is None:
+                return None
+            try:
+                with self.path.open("rb") as file:
+                    self._update(file)
+            except FileNotFoundError:
+                self._reset()
+            return len(self.starts)
+
     def image_slots(self, n: int) -> slice | None:
         """Look up one message before a rewind without reading any tool output."""
         with self.lock:

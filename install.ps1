@@ -1,6 +1,6 @@
 # Install this checkout for the current Windows user. Do not switch to the unported package on PyPI.
 [CmdletBinding()]
-param([switch]$Desktop)
+param([switch]$Desktop, [switch]$NoUpdateShell)
 $ErrorActionPreference = 'Stop'
 
 function Invoke-FreehandBuildStep {
@@ -41,15 +41,21 @@ try {
     Invoke-FreehandBuildStep '.\.venv\Scripts\python.exe' @('-c',
         'from freehand.runtime.shellenv import shell_path; raise SystemExit(0 if shell_path() else 1)')
     Invoke-FreehandBuildStep 'uv.exe' @('tool', 'install', '--python', '3.12', '--editable', '.[copilot,vertex]')
-    Invoke-FreehandBuildStep 'uv.exe' @('tool', 'update-shell')
     $bin = Get-FreehandToolBin
     Invoke-FreehandBuildStep (Join-Path $bin 'freehand.exe') @('--version')
+    if (-not $NoUpdateShell) {
+        Invoke-FreehandBuildStep 'uv.exe' @('tool', 'update-shell')
+    }
     if ($Desktop) {
         Invoke-FreehandBuildStep 'npm.cmd' @('--prefix', 'desktop', 'ci', '--no-fund', '--no-audit')
         Invoke-FreehandBuildStep 'npm.cmd' @('--prefix', 'desktop', 'run', 'dist', '--',
             '--win', '--x64', '--publish', 'never')
     }
-    Write-Host 'Open a new PowerShell window and run freehand login, then freehand or freehand web.'
+    if ($NoUpdateShell) {
+        Write-Host "Installed freehand.exe in $bin without changing PATH."
+    } else {
+        Write-Host 'Open a new PowerShell window and run freehand login, then freehand or freehand web.'
+    }
 } finally {
     Pop-Location
 }

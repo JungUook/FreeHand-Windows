@@ -1,4 +1,4 @@
-# Freehand 0.1.5 Windows 사용 안내
+# Freehand 0.1.6 Windows 사용 안내
 
 이 브랜치는 Windows 11 x64에서 빌드하고 검증한 로컬 포트입니다. 이 빌드는 Microsoft의 공식 배포판이 아닙니다.
 CLI, 브라우저, 데스크톱은 Windows에서 직접 실행됩니다. WSL 없이 사용할 수 있으며 명령 실행에는 Git for Windows의 Bash가 필요합니다.
@@ -12,8 +12,8 @@ CLI, 브라우저, 데스크톱은 Windows에서 직접 실행됩니다. WSL 없
 Git for Windows가 설치된 PC에서 다음 중 한 가지 방법으로 시작하세요.
 
 - 빌드 직후에는 `desktop\dist\win-unpacked\Freehand Local.exe`를 바로 실행합니다. 같은 폴더의 파일도 모두 필요합니다.
-- 설치하려면 `desktop\dist\Freehand-Local-0.1.5-windows-x64.exe`를 실행합니다. 로컬 빌드라서 게시자 서명이 없습니다.
-- 다른 폴더로 옮길 때는 `desktop\dist\Freehand-Local-0.1.5-windows-x64.zip`을 모두 풀고 `Freehand Local.exe`를 실행합니다.
+- 설치하려면 `desktop\dist\Freehand-Local-0.1.6-windows-x64.exe`를 실행합니다. 로컬 빌드라서 게시자 서명이 없습니다.
+- 다른 폴더로 옮길 때는 `desktop\dist\Freehand-Local-0.1.6-windows-x64.zip`을 모두 풀고 `Freehand Local.exe`를 실행합니다.
 
 앱에는 전용 Python 런타임과 CLI가 들어 있습니다. 처음 열면 사용할 서비스에 로그인하고 작업 폴더를 선택하세요.
 모델이 호출하는 Python, Node.js 등 개발 도구는 프로젝트에 맞게 별도로 설치해야 합니다.
@@ -181,7 +181,11 @@ Skydive는 전체 데스크톱을 볼 수 있습니다. 민감한 내용은 미�
 
 ## 스냅샷과 중지
 
-응답이 끝난 뒤 파일 변경 확인이 계속되는 동안에도 브라우저에서는 Esc, 터미널에서는 Ctrl+C로 중지할 수 있습니다.
+웹과 데스크톱에서 텍스트만 답한 경우 체크포인트를 저장하는 동안 다음 메시지를 보낼 수 있습니다.
+파일 작업은 해당 체크포인트가 준비될 때까지 기다립니다. 저장 중에는 대화 삭제와 서비스 종료가 보류됩니다.
+이미 실행 취소한 체크포인트는 파일 복원에 다시 사용할 수 없습니다.
+
+명령 실행과 그 뒤의 파일 변경 확인은 브라우저에서 Esc, 터미널에서 Ctrl+C로 중지할 수 있습니다.
 중지한 대화의 스냅샷 작업만 취소하며, 아직 보내지 않은 후속 메시지는 입력창으로 돌아옵니다.
 시작 또는 종료 시점의 파일 상태를 저장하지 못한 경우 해당 턴의 파일 실행 취소가 제한될 수 있습니다.
 
@@ -193,6 +197,12 @@ Ctrl+F로 검색하면 아직 표시하지 않은 기록도 차례로 불러와 
 
 ## 셸과 경로
 
+- 내장 터미널 입력이 2초 동안 막히면 붙여넣기를 멈춥니다. 일부 문자가 입력됐을 수 있으므로 다시 보내기 전에 내용을 확인하세요.
+- 개인 설정의 `instruction_fallbacks`로 `AGENTS.md`가 없을 때 읽을 파일을 지정합니다. 기본값은 `["CLAUDE.md"]`입니다.
+  파일 이름만 허용하며 심볼릭 링크와 정션은 건너뜁니다. 빈 배열을 지정하면 대체 파일을 읽지 않습니다.
+- 터미널의 개인 상태 줄 명령은 기본적으로 꺼져 있습니다. `status_line` 또는 `footer_command` 설정에는 직접 검토한 명령만 넣으세요.
+  다른 사용자가 쓸 수 있거나 권한 확인에 실패한 설정의 상태 줄 명령과 대체 지침은 사용하지 않습니다.
+  [설정 예시](config.md)에서 상태 줄에 전달되는 항목을 확인하세요.
 - 모델의 명령과 `!` 명령은 Git Bash에서 수행됩니다. Bash에서는 `E:\내 작업`을 `'/e/내 작업'`으로 쓸 수 있습니다.
 - Bash를 자동으로 찾지 못하면 PowerShell에서 `$env:FREEHAND_BASH = 'C:\Program Files\Git\bin\bash.exe'`로 지정하세요.
 - 자동으로 찾은 Git for Windows의 `bin/bash.exe`는 개인 프로필이 없으면 로그인 초기화를 생략합니다.
@@ -263,6 +273,11 @@ Windows 앱은 **Freehand Local**로 등록됩니다. 게시자는 **Freehand Lo
 Windows 버전은 수동으로 업데이트합니다. 포팅 변경을 유지한 채 소스를 갱신한 후 다시 빌드하세요.
 
 ## 개발자 검증
+
+Windows CI는 Python 3.10과 3.14에서 코어 검사를 실행하고 Chrome 전체 검사를 세 묶음으로 나눕니다.
+PowerShell 설치 검사는 `-NoUpdateShell`로 사용자 PATH를 보존합니다.
+`desktop`에서 `npm run smoke`를 실행하면 임시 프로필과 별도 `FREEHAND_HOME`으로 화면이 그려지는지 확인한 뒤 시험 서버를 종료합니다.
+다른 빌드를 직접 비교할 때도 빌드마다 별도의 `FREEHAND_HOME`을 지정하세요. 같은 서비스 등록 파일이나 세션을 공유하면 안 됩니다.
 
 [기존 검증 기록](windows-review.ko.md), [추가 검토 결과](windows-review-5.ko.md),
 [9차 검토 결과](windows-review-9.ko.md), [11차 검토 결과](windows-review-11.ko.md),

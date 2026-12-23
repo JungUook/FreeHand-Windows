@@ -193,7 +193,16 @@ def test_stop_refreshing_as_soon_as_cost_limit_reached(tmp_path, monkeypatch):
 @pytest.mark.parametrize("end", ["timeout", "cancel", "exit"])
 def test_stalled_refresh_does_not_hold_up_command(tmp_path, monkeypatch, end):
     cmd = "sleep 0.7" if end == "exit" else "sleep 1.5; echo late"
-    srv = FakeAnthropic([[tool_use("bash", 1, command=cmd, timeout_s=1)], [text("done")]])
+    # Allow for cold Git Bash startup in the normal-exit case. A stuck refresh still fails the 3s bound.
+    timeout = 3 if end == "exit" else 1
+    issued = []
+
+    def request_command(_body):
+        # A cold SDK import can take longer than the command. Time from when the server issues it.
+        issued.append(time.monotonic())
+        return [tool_use("bash", 1, command=cmd, timeout_s=timeout)]
+
+    srv = FakeAnthropic([request_command, [text("done")]])
     h = claude(tmp_path, srv.url, monkeypatch, cache_keepalive_s=0.15)
     mod = load_runtime(h)
     agent = mod.Agent(h)
@@ -213,7 +222,6 @@ def test_stalled_refresh_does_not_hold_up_command(tmp_path, monkeypatch, end):
 
     srv.answer_keepalive = stall
     try:
-        start = time.monotonic()
         if end == "cancel":
             with pytest.raises(mod.Cancelled):
                 agent.run()
@@ -221,7 +229,7 @@ def test_stalled_refresh_does_not_hold_up_command(tmp_path, monkeypatch, end):
             assert agent.run() == 0
             expected = "killed after 1s timeout" if end == "timeout" else "exit 0"
             assert expected in json.dumps(transcript(h))
-        assert time.monotonic() - start < 3
+        assert len(issued) == 1 and time.monotonic() - issued[0] < 3
         assert len(srv.keepalives) == 1 and disconnected.wait(1)
     finally:
         srv.close()

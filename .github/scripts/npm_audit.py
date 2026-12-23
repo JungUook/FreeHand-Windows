@@ -61,12 +61,13 @@ def problems(report, lock, today, level='moderate'):
 
 
 def main(cwd='.'):
-    run = subprocess.run([shutil.which('npm') or 'npm', 'audit', '--json'], cwd=cwd, capture_output=True, text=True)
+    run = subprocess.run([shutil.which('npm') or 'npm', 'audit', '--json'], cwd=cwd, capture_output=True,
+                         text=True, encoding='utf-8')
     try:
         report = json.loads(run.stdout)
     except ValueError:
         report = {'error': run.stderr.strip() or run.stdout.strip()}
-    lock = json.loads((Path(cwd) / 'package-lock.json').read_text())
+    lock = json.loads((Path(cwd) / 'package-lock.json').read_text(encoding='utf-8'))
     found = problems(report, lock, datetime.date.today())
     for line in found:
         print('npm audit: ' + line, file=sys.stderr)

@@ -4,6 +4,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from freehand import snapshots
 from freehand.runtime import filelock
 from freehand.snapshots import SnapshotError, Snapshots
@@ -48,9 +50,10 @@ def test_index_lock_is_not_removed_when_flock_is_not_held(tmp_path, monkeypatch)
         raise OSError("locking unavailable")
 
     monkeypatch.setattr(filelock, "flock", fail_flock)
-    with snaps._locked():
-        assert not snaps._flocked
-        assert lock.exists()
+    with pytest.raises(SnapshotError, match="locking unavailable"):
+        with snaps._locked():
+            pytest.fail("snapshot work must not run without a process lock")
+    assert not snaps._flocked and not snaps._held
     assert lock.exists()
 
 

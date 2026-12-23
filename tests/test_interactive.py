@@ -492,3 +492,51 @@ def test_the_terminal_names_a_session_after_its_first_exchange(tmp_path, monkeyp
     finally:
         srv.close()
     assert len(srv.requests) == 2
+
+
+def test_instruction_fallbacks_setting_turns_claude_md_off(tmp_path):
+    (tmp_path / "CLAUDE.md").write_text("claude rules")
+    assert [f.name for f in session.project_files(tmp_path)] == ["CLAUDE.md"]
+    session.save_setting("instruction_fallbacks", [])
+    assert session.project_files(tmp_path) == []
+    session.save_setting("instruction_fallbacks", ["RULES.md"])
+    (tmp_path / "RULES.md").write_text("r")
+    assert [f.name for f in session.project_files(tmp_path)] == ["RULES.md"]
+    (tmp_path / "AGENTS.md").write_text("a")
+    assert [f.name for f in session.project_files(tmp_path)] == ["AGENTS.md"]
+
+
+def test_instruction_fallbacks_ignores_paths_hidden_names_and_duplicates(tmp_path):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (tmp_path / "OUTSIDE.md").write_text("x")
+    (sub / ".hidden.md").write_text("x")
+    (sub / "RULES.md").write_text("r")
+    bad = ["../OUTSIDE.md", "sub/RULES.md", str(tmp_path / "OUTSIDE.md"), "..", ".", ".hidden.md", "a\\b.md", 3, ""]
+    bad.extend(["RULES.md:hidden", "RULES.md\0", "*.md", "a" * 500])
+    session.save_setting("instruction_fallbacks", bad)
+    assert session.project_files(sub) == []
+    session.save_setting("instruction_fallbacks", [*bad, "RULES.md", "RULES.md"])
+    assert [f.name for f in session.project_files(sub)] == ["RULES.md"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows settings ACL")
+@pytest.mark.parametrize("access", [False, None])
+def test_untrusted_config_cannot_run_status_command_or_choose_instructions(tmp_path, monkeypatch, access):
+    from freehand import hooks
+
+    session.save_setting("instruction_fallbacks", ["RULES.md"])
+    session.save_setting("status_line", "echo unexpected")
+    session.save_setting("footer_command", "echo unexpected")
+    (tmp_path / "RULES.md").write_text("r")
+    monkeypatch.setattr(session.auth, "settings_access", lambda *a, **k: ("config.json", access))
+    assert hooks.status_line_command() is None
+    assert session.project_files(tmp_path) == []
+
+
+def test_instruction_fallbacks_do_not_follow_links(tmp_path, monkeypatch):
+    session.save_setting("instruction_fallbacks", ["LINK.md", "RULES.md"])
+    for name in ("LINK.md", "RULES.md"):
+        (tmp_path / name).write_text("r")
+    monkeypatch.setattr(session.safepath, "is_link", lambda path: path.name == "LINK.md")
+    assert session.project_files(tmp_path) == [tmp_path / "RULES.md"]

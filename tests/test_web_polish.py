@@ -200,6 +200,13 @@ def test_the_project_menu_offers_every_project_and_ticks_the_one_in_use(page):
     page.eval("view.overview.ready = true; view.overview.projects = Array.from({length: 15}, (_, i) => "
               "({path: '/work/p' + i, name: 'p' + i, sessions: [], count: 0})); view.cwd = '/work/p3'; "
               "log.replaceChildren(welcome())")
+    # The tagline is new to this view. A slow SVG load must not move the target between hit-test and mouseup.
+    assert page.eval("""(async () => {
+        const top = () => document.querySelector('#log .welcome .where').getBoundingClientRect().top;
+        const before = top();
+        await Promise.all([...log.querySelectorAll('.welcome img')].map(img => img.decode()));
+        return Math.abs(top() - before) < 1;
+    })()""")
     ui.click(page, "#log .welcome .where")
     page.wait_for("Boolean(document.querySelector('.pop.projects-menu'))")
     names = page.eval("[...document.querySelectorAll('.pop.projects-menu .project-list .menu-label')]"

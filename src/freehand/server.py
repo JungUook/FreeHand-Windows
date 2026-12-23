@@ -30,6 +30,8 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from collections import Counter
+from functools import cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -375,7 +377,9 @@ class Hub:
 
     def busy(self) -> bool:
         with self.lock:
-            return self.window_control.busy() or any(c.busy for c in self.controllers.values())
+            # An idle conversation can still be saving its checkpoint. Don't restart or quit under that writer.
+            return self.window_control.busy() or any(
+                c.busy or (c._last_snap is not None and not c._last_snap.is_set()) for c in self.controllers.values())
 
     def idle_for(self) -> float:
         """How long nothing has run and no page has been open (0 while either)."""
@@ -439,10 +443,12 @@ class Hub:
         rows: dict[str, list[dict[str, Any]]] = {}
         found = self.listed_sessions() if found is None else found
         archived: dict[str, int] = {}
+        # A project may have hundreds of sessions. Resolve each Windows spelling once per request only.
+        folder_key = cache(session.folder_key)
         for s in found:
             folder = session.project_path(s)
             if s.get("interactive") and folder:          # a worktree's conversations are listed under its project
-                folder = session.folder_key(folder)
+                folder = folder_key(folder)
                 if s.get("archived"):
                     archived[folder] = archived.get(folder, 0) + 1
                     rows.setdefault(folder, [])
@@ -457,7 +463,7 @@ class Hub:
         shown = [p for p in list(rows) + fresh if p not in hidden]
         # two folders of one name (~/a/proj, ~/b/proj) read as two "proj": the one above tells them apart
         names = [Path(p).name or p for p in shown]
-        twice = {n for n in names if names.count(n) > 1}
+        twice = {n for n, count in Counter(names).items() if count > 1}
         return [{"path": p, "name": f"{Path(p).parent.name}/{n}" if n in twice and Path(p).parent.name else n,
                  "missing": not _project_exists(p),
                  "sessions": rows.get(p, []) if p in every else rows.get(p, [])[:MAX_LISTED],
@@ -542,6 +548,28 @@ class Hub:
             return []
         return [{"path": p["path"], "name": p["name"], "count": p["count"]}
                 for p in self.projects(cwd, limit=10**6) if needle in p["name"].lower() and not p["missing"]][:10]
+
+    def sidebar(self, query: dict[str, str]) -> dict[str, Any]:
+        """Page one list independently of the polled overview. Filter before slicing, even for older titles."""
+        kind = query.get("kind")
+        needle = query.get("q", "").strip().casefold()
+        if kind == "projects":
+            projects = self.projects(self.location(query), limit=10**6)
+            rows = [{k: p[k] for k in ("name", "path", "count", "missing", "archived")} for p in projects]
+        elif kind == "conversations" or (kind == "sessions" and query.get("path")):
+            folder_key = cache(session.folder_key)
+            project = folder_key(query["path"]) if kind == "sessions" else ""
+            rows = [self.row(s) for s in self.listed_sessions() if s.get("interactive") and not s.get("archived")
+                    and folder_key(session.project_path(s) or "") == project]
+            rows.sort(key=lambda r: not r["pinned"])
+        else:
+            raise ApiError(400, "Choose a sidebar list.")
+        key = "name" if kind == "projects" else "title"
+        matches = [r for r in rows if needle in r[key].casefold()] if needle else rows
+        offset = int(query["offset"]) if re.fullmatch(r"[0-9]{1,10}", query.get("offset", "")) else 0
+        pages = int(query["pages"]) if re.fullmatch(r"[0-9]{1,10}", query.get("pages", "")) else 1
+        page = matches[offset:offset + max(pages, 1) * MAX_LISTED]
+        return {"rows": page, "total": len(rows), "matches": len(matches)}
 
     def overview(self, cwd: Path | None, limit: int = MAX_LISTED, every: Any = ()) -> dict[str, Any]:
         found = self.listed_sessions()
@@ -780,6 +808,7 @@ class Hub:
         """Take a session out of the list. Its directory is moved to trash/ under Freehand's home, not deleted."""
         c = self.controller(sid)
         c.idle()
+        c._wait_snapshot()  # a completed text reply can still be writing to the directory about to move
         if c.locked_elsewhere():
             raise ApiError(409, "This session is working in another process. Stop it before deleting it.")
         owned = [t for t in list(self.workbench.terminals.values()) if t.owner == sid]
@@ -1051,6 +1080,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001  (no key, no network, a service without a model list)
                 code, message = connections.discovery_error(exc)
                 raise ApiError(502, message, code="discovery_" + code) from None
+        elif parts == ["api", "sidebar"]:
+            self.json(hub.sidebar(query))
         elif parts == ["api", "archived"]:            # a project's archived sessions, which the list leaves out
             project = None if query.get("no_project") == "1" else str(query.get("path") or "")
             self.json({"hits": [hub.row(s) for s in session.all_sessions()
@@ -1079,22 +1110,22 @@ class Handler(BaseHTTPRequestHandler):
                                  for t in tools]})
         elif len(parts) == 3 and parts[:2] == ["api", "sessions"]:
             c = hub.controller(parts[2])
-            if query.get("history") in ("recent", "sent"):
-                before = query.get("before", "")
-                sent_only = query["history"] == "sent"
-                if (before or sent_only) and not re.fullmatch(r"[0-9a-f]{32}\.[0-9]{1,16}", before):
+            mode = query.get("history")
+            before = query.get("before", "") if mode in ("recent", "sent") else ""
+            if before or mode == "sent":
+                if not re.fullmatch(r"[0-9a-f]{32}\.[0-9]{1,16}", before):
                     raise ApiError(400, "Invalid history cursor.")
                 try:
-                    page = c.history_page(before or None, sent_only=sent_only)
+                    page = c.history_page(before, sent_only=mode == "sent")
                 except ControlError:
                     raise ApiError(409, "Conversation changed. Reopen it to see earlier messages.",
                                    "history_changed") from None
-                if before:
-                    self.json(page)
-                    return
-            else:
-                paged = self.headers.get("X-Freehand-History") == "page"
-                page = c.history_page() if paged else {"history": history(c.dir)}
+                self.json(page)
+                return
+            paged = mode == "recent" or self.headers.get("X-Freehand-History") == "page"
+            page = c.opening_history(recent=paged)
+            if page is None:
+                raise ApiError(409, "Conversation changed. Reopen it to see earlier messages.", "history_changed")
             self.json({"state": c.state(), **page,
                        "asset_ticket": hub.issue_ticket(f"/api/sessions/{parts[2]}/"),
                        "asset_ticket_expires_in": TICKET_TTL_S})
@@ -1195,22 +1226,32 @@ class Handler(BaseHTTPRequestHandler):
             c.listeners.append(inbox.put)
             hello_seq = c.seq
         try:
+            pending: list[dict[str, Any]] = [
+                {"type": "hello", "resumed": missed is not None, "seq": hello_seq}, *(missed or []),
+            ]
+            if after is not None and missed is None:
+                # Subscribe first: even if more than a buffer of events arrives while we read, none can escape.
+                snapshot = c.opening_history(recent=True)
+                if snapshot is None:
+                    raise ApiError(409, "Conversation changed. Reopen it to see new messages.", "history_changed")
+                hello_seq = snapshot["seq"]
+                pending[0].update(snapshot=snapshot, seq=hello_seq)
+                del snapshot  # don't keep a history page alive for the lifetime of the connection
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
-            pending: list[dict[str, Any]] = [
-                {"type": "hello", "state": c.state(), "resumed": missed is not None, "seq": hello_seq},
-                *(missed or []),
-            ]
+            pending[0]["state"] = c.state()
             while True:
                 if pending:
                     event: dict[str, Any] | None = pending.pop(0)
                 else:
                     try:
                         event = inbox.get(timeout=PING_S)
+                        if event["seq"] <= hello_seq:  # already included in the replacement snapshot
+                            continue
                     except queue.Empty:
                         event = None
                 if event:

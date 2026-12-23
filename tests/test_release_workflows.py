@@ -40,7 +40,7 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
     source = (WORKFLOWS / "ci.yml").read_text()
     assert "  workflow_call:\n" in source
     tests = job(source, "core")
-    assert "os: [ubuntu-latest, macos-latest]" in tests
+    assert "os: [ubuntu-latest, macos-latest, windows-latest]" in tests
     assert 'python: ["3.10", "3.14"]' in tests
     assert "pytest -q --suite=core" in tests
     quality = job(source, "quality")
@@ -48,7 +48,7 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
         assert command in quality
     browser = job(source, "browser")
     assert "--suite=browser --require-browser" in browser
-    assert "os: [ubuntu-latest, macos-latest]" in browser
+    assert "os: [ubuntu-latest, macos-latest, windows-latest]" in browser
     assert "shard: [1, 2, 3]" in browser
     assert "--shard=${{ matrix.shard }}/3" in browser
     assert "--python 3.9" in job(source, "runtime-python39")
@@ -59,6 +59,27 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
     assert positions == sorted(positions)
     assert "--omit" not in dependencies
     assert "continue-on-error" not in source
+
+
+def test_windows_installs_are_isolated_and_the_desktop_must_render():
+    source = (WORKFLOWS / "ci.yml").read_text()
+    install = job(source, "install-script")
+    assert "os: [ubuntu-latest, windows-latest]" in install
+    powershell = install.split("shell: powershell", 1)[1]
+    for variable in ("FREEHAND_HOME", "UV_TOOL_DIR", "UV_TOOL_BIN_DIR"):
+        assert variable + ": ${{ runner.temp }}/" in powershell
+    assert powershell.count(r"& .\install.ps1 -NoUpdateShell") == 2
+    assert "GetEnvironmentVariable('Path', 'User')" in powershell
+    assert "& $cli --version" in powershell and "& $cli update" in powershell
+    desktop = job(source, "desktop-dependencies")
+    assert "os: [ubuntu-latest, windows-latest]" in desktop
+    assert desktop.index("uv sync --locked --all-extras") < desktop.index("npm.cmd run smoke")
+
+
+def test_ci_checks_do_not_persist_checkout_credentials():
+    source = (WORKFLOWS / "ci.yml").read_text()
+    for checkout in source.split("- uses: actions/checkout@")[1:]:
+        assert "persist-credentials: false" in checkout.split("      - ", 1)[0]
 
 
 def test_lockfile_excludes_the_reported_vulnerable_build_dependencies():

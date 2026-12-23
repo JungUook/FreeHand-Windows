@@ -49,7 +49,7 @@ USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env",
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
                      "max_output_tokens", "image_max_bytes", "model_options", "service_tier")
-PROJECT_FILES = ("AGENTS.md", "CLAUDE.md")     # per directory, the first that exists
+INSTRUCTION_FALLBACKS = ["CLAUDE.md"]          # setting `instruction_fallbacks`: read when a directory has no AGENTS.md
 # Context windows reported by GET /v1/models on the ChatGPT plan, 2026-10-11; the cache in models.json is preferred.
 # Built-in service presets for `freehand login <service>` (label, provider, api_key_env, api_base, default_model).
 SERVICES: dict[str, dict[str, Any]] = {
@@ -188,14 +188,15 @@ def load_settings(*, strict: bool = False) -> dict[str, Any]:
     (cli.main), so this only happens when it breaks while a session is open."""
     try:
         data = read_settings()
-        if os.name == "nt" and any(k in data for k in ("hooks", "projects", "mcp_servers")):
+        protected = ("hooks", "projects", "mcp_servers", "instruction_fallbacks", "status_line", "footer_command")
+        if os.name == "nt" and any(k in data for k in protected):
             name, access = auth.settings_access(settings_path().parent, config_loaded=True)
             if not access:
                 # Ignoring an untrusted policy must not turn a pre_bash denial into permission to run.
                 hooks = data.get("hooks")
                 if strict and (access is None or (isinstance(hooks, dict) and hooks.get("pre_bash"))):
                     raise SettingsError(f"Cannot verify {name} permissions for pre_bash.")
-                for key in ("hooks", "projects", "mcp_servers"):
+                for key in protected:
                     data.pop(key, None)
         return data
     except SettingsError:
@@ -239,14 +240,21 @@ def _settings_lock() -> Iterator[None]:
 
 def _atomic_write_json(path: Path, data: Any, *, parents: bool = True) -> None:
     path.parent.mkdir(parents=parents, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    _replace_json(path, data)
+
+
+def _replace_json(path: Path, data: Any) -> None:
+    """Write privately in the existing directory. A failed write or rename must leave the old file intact."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     text = json.dumps(data, indent=1, ensure_ascii=False) + "\n"
-    if os.name == "nt":
+    try:
         with os.fdopen(fcntl.private_output(tmp), "wb") as stream:
             stream.write(text.encode("utf-8"))
-    else:
-        tmp.write_text(text, encoding="utf-8")
-    fcntl.replace(tmp, path)
+        fcntl.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 def write_settings(data: dict[str, Any]) -> None:
@@ -802,14 +810,15 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
 
 
 @contextlib.contextmanager
-def locked(d: Path) -> Iterator[None]:
-    """Keep a session idle until its directory has moved or been removed."""
+def _file_lock(d: Path, name: str, *, shared: bool = False) -> Iterator[None]:
     home = auth.home()
     if d.parent not in (sessions_dir(), home / "trash"):
         raise safepath.OutsideRoot("Not a managed session.")
     safepath.check_within(home, d / "session.json")
     # Windows cannot move a directory with an open lock inside. Keep its lock in Freehand's private locks/.
     lock = fcntl.session_path(sessions_dir() / d.name if os.name == "nt" else d)
+    if name != "session.lock":
+        lock = lock.with_name(f"{d.name}.{name}" if os.name == "nt" else name)
     safepath.check_within(home, lock)
     if safepath.is_link(lock):
         raise safepath.OutsideRoot("Session lock is a link.")
@@ -820,10 +829,24 @@ def locked(d: Path) -> Iterator[None]:
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     with os.fdopen(os.open(lock, flags, 0o600), "r+") as f:
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(f, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         except BlockingIOError:
+            if name == "checkpoint.lock":
+                raise RuntimeError("A file checkpoint or deletion is in progress. Try again shortly.") from None
             raise RuntimeError("the model is working in that session in another Freehand; stop it there "
                                "first") from None
+        yield
+
+
+def checkpointing(d: Path) -> contextlib.AbstractContextManager[None]:
+    # Several text turns can finish before their checkpoints. Don't block the next model call.
+    return _file_lock(d, "checkpoint.lock", shared=True)
+
+
+@contextlib.contextmanager
+def locked(d: Path) -> Iterator[None]:
+    """Keep the session idle, including checkpoint callbacks still writing after a text reply."""
+    with _file_lock(d, "session.lock"), _file_lock(d, "checkpoint.lock"):
         yield
 
 
@@ -934,7 +957,9 @@ def purge(d: Path) -> None:
         else:
             safepath.remove(auth.home(), d)
     if os.name == "nt" and not (sessions_dir() / d.name).exists():
-        fcntl.session_path(sessions_dir() / d.name).unlink(missing_ok=True)
+        lock = fcntl.session_path(sessions_dir() / d.name)
+        lock.unlink(missing_ok=True)
+        lock.with_name(f"{d.name}.checkpoint.lock").unlink(missing_ok=True)
 
 
 def _move_to_trash(d: Path) -> Path:
@@ -1178,16 +1203,29 @@ def set_trust(cwd: Path, trusted: bool) -> None:
 
 
 def project_files(cwd: Path) -> list[Path]:
-    """AGENTS.md (or CLAUDE.md) from the repository root down to cwd, outermost first."""
+    """AGENTS.md or the configured fallback from repository root down to cwd, outermost first."""
     cwd = cwd.resolve()
     root = git_root(cwd) or cwd
     dirs = [cwd] + [p for p in cwd.parents if root == p or root in p.parents]
     found = []
+    fallbacks = load_settings().get("instruction_fallbacks", INSTRUCTION_FALLBACKS)
+    if not isinstance(fallbacks, list):
+        fallbacks = INSTRUCTION_FALLBACKS
+    names = ["AGENTS.md"]
+    for n in fallbacks:
+        # plain, visible file names only: no separators, `.`/`..`, hidden names or absolute paths
+        if (isinstance(n, str) and n and Path(n).name == n and not n.startswith(".")
+                and not any(c in n for c in ("\\", ":", "\0")) and n not in names):
+            names.append(n)
     for d in reversed(dirs):
-        for name in PROJECT_FILES:
-            if (d / name).is_file():
-                found.append(d / name)
-                break
+        for name in names:
+            path = d / name
+            try:
+                if not safepath.is_link(path) and path.is_file():
+                    found.append(path)
+                    break
+            except OSError:
+                continue  # an invalid or overlong configured name must not block the next fallback
     return found
 
 

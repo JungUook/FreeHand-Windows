@@ -11,6 +11,7 @@ const trustedEvent = { trusted: true };
 const trusted = (event) => Boolean(event && event.trusted);
 const assertTrusted = (event) => { if (!trusted(event)) throw new Error("Untrusted window"); };
 const context = vm.createContext({
+  SMOKE: false, app: { getPath: () => "/isolated-test-profile" },
   fs: { statSync: (folder) => ({ isDirectory: () => folder === "/project" }) },
   os: { homedir: () => "/home" }, readState: () => saved,
   remember: (changes) => { saved = { ...saved, ...changes }; },
@@ -31,6 +32,9 @@ assert.equal(saved.folder, undefined, "untrusted IPC cannot overwrite the rememb
 listeners.folder(trustedEvent, "/project");
 assert.equal(handlers["last-folder"](trustedEvent), "/project");
 assert.equal(cwd(), "/project");
+context.SMOKE = true;
+assert.equal(cwd(), "/isolated-test-profile", "smoke tests never launch in the user's project");
+context.SMOKE = false;
 listeners.folder(trustedEvent, "/gone");
 assert.equal(saved.folder, "/project", "an invalid folder cannot replace the last selection");
 

@@ -11,7 +11,7 @@ import pytest
 
 from freehand import control, session, snapshots
 from freehand.runtime import filelock
-from fakes import FakeResponses, say
+from fakes import FakeResponses, call, say
 from repl_driver import Driver, wait_until
 
 
@@ -36,7 +36,7 @@ def test_timed_out_snapshot_reaps_git_child_holding_both_pipes(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("failure", [False, True])
-def test_stop_after_response_while_checkpoint_pending(tmp_path, monkeypatch, failure):
+def test_stop_after_tool_response_while_checkpoint_pending(tmp_path, monkeypatch, failure):
     work = tmp_path / "work"
     work.mkdir()
     release, entered, replied = threading.Event(), threading.Event(), threading.Event()
@@ -56,6 +56,8 @@ def test_stop_after_response_while_checkpoint_pending(tmp_path, monkeypatch, fai
                     return "error", "rejected"
                 return submit(*args, **kwargs)
             finally:
+                # A non-shell tool can complete before its checkpoint (a pure text turn is already idle).
+                c.agent.meta["tool_calls"] += 1
                 replied.set()
 
         monkeypatch.setattr(c.snaps, "checkpoint", blocked)
@@ -115,7 +117,9 @@ def test_terminal_ctrl_c_after_response_releases_the_prompt(tmp_path, monkeypatc
 def test_two_sessions_can_stop_independently_while_waiting_for_same_store(tmp_path):
     work = tmp_path / "project"
     work.mkdir()
-    server = FakeResponses([[say("first")], [say("second")], [say("resumed")]])
+    # A text answer no longer waits for Git. A command *must* wait and stay cancellable.
+    server = FakeResponses([[call("bash", i, command="echo forbidden > escaped")] for i in (1, 2)]
+                           + [[say("resumed")]])
     controllers = []
     try:
         session.save_setting("api_base", server.url)
@@ -129,7 +133,7 @@ def test_two_sessions_can_stop_independently_while_waiting_for_same_store(tmp_pa
             filelock.flock(lock, filelock.LOCK_EX)
             for c in controllers:
                 c.send("hello")
-                wait_until(lambda: c.agent.meta["model_calls"] == 1, what="model response before checkpoint")
+                wait_until(lambda: c.agent.meta["tool_calls"] == 1, what="command waiting for checkpoint")
             for c in controllers:
                 assert c.busy
                 c.interrupt()
@@ -139,7 +143,9 @@ def test_two_sessions_can_stop_independently_while_waiting_for_same_store(tmp_pa
                 assert not (repo / "HEAD").exists()
         second.send("resume")
         second.worker.join(10)
-        assert not second.busy and second.snaps.entries()[-1]["end"]
+        assert not second.busy and second._last_snap.wait(5)
+        assert second.snaps.entries()[-1]["end"]
+        assert not (work / "escaped").exists()
         assert len(server.requests) == 3
     finally:
         for c in controllers:
@@ -165,7 +171,7 @@ def test_shared_store_contention_does_not_disable_future_snapshots(tmp_path, mon
 def test_stop_during_final_diff_releases_repository(tmp_path, monkeypatch):
     work = tmp_path / "project"
     work.mkdir()
-    server = FakeResponses([[say("answer")]])
+    server = FakeResponses([[call("bash", 1, command="echo edit > changed")], [say("answer")]])
     try:
         session.save_setting("api_base", server.url)
         c = control.Controller(session.create(work, interactive=True), work)
@@ -180,6 +186,7 @@ def test_stop_during_final_diff_releases_repository(tmp_path, monkeypatch):
         monkeypatch.setattr(c.snaps, "_run", stall)
         c.send("hello")
         wait_until(lambda: (work / "started").exists(), what="final snapshot commit")
+        assert (work / "changed").read_text().strip() == "edit"
         assert c.changes()["off"]
         c.interrupt()
         c.worker.join(2)

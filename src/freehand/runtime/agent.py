@@ -77,7 +77,7 @@ RUNTIME_DIR = Path(__file__).resolve().parent
 RETRY_DELAY_S = 0.2
 CONNECTION_RETRY_DELAY_S = 5.0
 NETWORK_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError)
-# Error codes that retrying cannot fix (Sign in with ChatGPT errors-and-recovery, plus API quota exhaustion).
+# Error codes retrying cannot fix (Sign in with ChatGPT, API quota/auth, and rejected requests).
 NON_RETRYABLE_CODES = {
     "subscription_sharing_usage_limit_exceeded", "subscription_sharing_user_not_eligible",
     "subscription_sharing_unsupported_capability", "subscription_sharing_route_not_supported",
@@ -85,7 +85,7 @@ NON_RETRYABLE_CODES = {
     "chatpass_v2_invalid_authorization_context", "insufficient_quota",
     "quota_exceeded", "usage_limit_reached", "billing_hard_limit_reached", "invalid_api_key",
     "authentication_error", "permission_error", "invalid_request_error", "context_length_exceeded",
-    "model_not_found", "content_policy_violation", "reasoning_deadline_exceeded",
+    "model_not_found", "content_policy_violation", "reasoning_deadline_exceeded", "invalid_prompt",
 }
 USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
 

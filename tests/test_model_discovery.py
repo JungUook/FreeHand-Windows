@@ -75,7 +75,8 @@ def configure(client, service, provider="anthropic"):
 def command():
     env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
     return subprocess.run([sys.executable, "-m", "freehand", "models"],
-                          capture_output=True, text=True, env=env, timeout=12)
+                          # Bound SDK startup separately from the service deadline measured at the fake server.
+                          capture_output=True, text=True, env=env, timeout=30 if os.name == "nt" else 12)
 
 
 @pytest.mark.parametrize("provider", ["anthropic", "openai-chat"])

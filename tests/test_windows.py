@@ -276,6 +276,37 @@ def test_console_decodes_split_characters(tmp_path, monkeypatch):
     wait_until(lambda: term.process.poll() is not None)
 
 
+def test_terminal_full_pipe_has_a_deadline_and_can_resume():
+    import _winapi
+    import msvcrt
+    import threading
+    from freehand import terminals, windows_terminal as win
+    terminal = object.__new__(terminals.Terminal)
+    console = terminal.process = object.__new__(win.Console)
+    console.exit, console.lock = None, threading.Lock()
+    reader, console.writer = os.pipe()
+    # If a regression blocks a synchronous write, release this fixture rather than hanging the suite.
+    with os.fdopen(reader, "rb", buffering=0) as pipe:
+        release = threading.Timer(6, pipe.close)
+        release.start()
+        try:
+            win.nonblocking_input(console.writer)
+            start = time.monotonic()
+            with pytest.raises(ValueError, match="blocked"):
+                terminal.write("x" * 65536)
+                terminal.write("x" * 65536)
+            assert 1.8 < time.monotonic() - start < 5
+            available = _winapi.PeekNamedPipe(msvcrt.get_osfhandle(reader))[0]
+            assert available > 0 and pipe.read(available) == b"x" * available
+            terminal.write("text\r\n")
+            assert _winapi.PeekNamedPipe(msvcrt.get_osfhandle(reader))[0] == 5
+            assert pipe.read(10) == b"text\r"
+        finally:
+            release.cancel()
+            release.join()
+            os.close(console.writer)
+
+
 def test_console_decodes_at_every_byte_boundary(monkeypatch):
     from freehand import windows_terminal as win
     from types import SimpleNamespace

@@ -86,14 +86,19 @@ class Terminal:
         if len(data) > 65536:
             raise ValueError("Terminal input is limited to 64 KB.")
         if os.name == "nt":
-            self.process.write(text)
-            return
+            data = data.replace(b"\r\n", b"\r").replace(b"\n", b"\r")
         deadline = time.monotonic() + 2
         while data:
             if time.monotonic() >= deadline:
                 raise ValueError("Terminal input is blocked; only part of the paste may have been accepted.")
             try:
-                data = data[os.write(self.fd, data):]
+                if os.name == "nt":
+                    count = self.process.write(data)
+                    if not count:
+                        time.sleep(.01)
+                else:
+                    count = os.write(self.fd, data)
+                data = data[count:]
             except BlockingIOError:
                 select.select([], [self.fd], [], 0.1)
             except OSError:

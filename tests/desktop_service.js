@@ -219,6 +219,18 @@ async function check() {
     assert.equal(h.state().address, NEW, "startup failure does not lose the pending replacement");
   }
 
+  {
+    const h = harness({ url: OLD, stale: false });
+    await h.launch();
+    h.health = new Error("Temporary service lag");
+    await h.tick();
+    h.outputs.push({ url: OLD, stale: false });
+    await h.tick();
+    assert.equal(h.starts.length, 2);
+    assert.deepEqual(h.loads, [OLD + "#session/s1"], "a recovered service preserves the original page");
+    assert.equal(h.inert(), false);
+  }
+
   for (const unavailable of [false, true]) {
     const h = harness({ url: OLD, stale: false });
     await h.launch();

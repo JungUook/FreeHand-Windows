@@ -74,10 +74,10 @@ def test_settings_and_composer_offer_astra_reasoning_and_drop_persistent_on_swit
     assert page.eval(f"{mode}.getAttribute('aria-pressed')") == "true"
     page.eval("[...document.querySelectorAll('.pop.models .seg button')].find(b => b.textContent === 'Max').click()")
     assert page.eval("effortNow()") == "max"
-    page.eval("$('model').click()")
+    assert page.eval(f"{mode}.getAttribute('aria-pressed')") == "false"
     page.eval(f"{mode}.click()")
     assert page.eval("effortNow()") == "persistent"
-    page.eval("void chooseModel('gpt-6.2-astra')")
+    page.eval("closeMenus(); void chooseModel('gpt-6.2-astra')")
     assert page.eval("effortNow()") == "high"
     page.eval("$('model').click()")
     assert page.eval(f"Boolean({mode})") is False
@@ -103,7 +103,7 @@ def test_chatgpt_astra_offers_and_saves_both_modes(client, chrome_page, saved):
     assert page.eval("document.querySelector('.pop.models .ultra').getAttribute('aria-pressed')") == "true"
     page.eval("document.querySelector('.pop.models .persistent').click()")
     assert page.eval("effortNow()") == "persistent"
-    page.eval("$('model').click()")
+    assert page.eval("document.querySelector('.pop.models .ultra').getAttribute('aria-pressed')") == "false"
     page.eval("document.querySelector('.pop.models .ultra').click()")
     assert page.eval("effortNow()") == "ultra"
     page.eval("void chooseModel('gpt-6.2-sol')")

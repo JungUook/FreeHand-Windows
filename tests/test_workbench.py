@@ -193,6 +193,102 @@ def test_git_operations_and_isolated_worktree(client):
     assert not path.exists()
 
 
+def git_symlink(cwd, link, target):
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows does not grant this account symbolic link creation")
+        raise
+    if sys.platform == "win32":
+        git(cwd, "config", "core.symlinks", "true")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows junctions and alternate streams")
+def test_git_entries_reject_junctions_streams_and_device_paths(client, tmp_path):
+    import _winapi
+    sid = create(client)
+    cwd = client.hub.cwd
+    git(cwd, "init", "-b", "main")
+    (tmp_path / "outside.txt").write_text("independent edit")
+    _winapi.CreateJunction(str(tmp_path), str(cwd / "link"))
+    for path in ("link/outside.txt", "name:stream", "../outside.txt", "//server/share/file", "C:relative"):
+        assert get(client, "git-diff", sid, path=path, untracked="1")[0] == 403
+        assert post(client, "git", sid, action="discard", paths=[path], confirm=True)[0] == 403
+    assert (tmp_path / "outside.txt").read_text() == "independent edit"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Git checkout with symbolic links disabled")
+def test_discard_git_link_placeholder_preserves_target_without_symlink_privilege(client):
+    sid = create(client)
+    cwd = client.hub.cwd
+    git(cwd, "init", "-b", "main")
+    git(cwd, "config", "core.symlinks", "false")
+    target, link = cwd / "target", cwd / "current"
+    target.write_bytes(b"original")
+    git(cwd, "add", "target")
+    # Write the mode Git uses for links directly to the test index. No OS link privilege is needed.
+    link.write_bytes(b"first")
+    blob = git(cwd, "hash-object", "-w", "current").strip()
+    git(cwd, "update-index", "--add", "--cacheinfo", f"120000,{blob},current")
+    git(cwd, "commit", "-m", "initial")
+    link.write_bytes(b"target")
+    target.write_bytes(b"independent edit")
+    assert post(client, "git", sid, action="discard", paths=["current"], confirm=True)[0] == 200
+    assert link.read_bytes() == b"first"
+    assert target.read_bytes() == b"independent edit"
+    assert git(cwd, "ls-files", "--stage", "current").startswith("120000 ")
+
+
+def test_git_panel_operates_on_the_selected_symbolic_link(client):
+    sid = create(client)
+    cwd = client.hub.cwd
+    git(cwd, "init", "-b", "main")
+    target = cwd / "target.md"
+    target.write_text("original\n")
+    git(cwd, "add", "target.md")
+    git(cwd, "commit", "-m", "initial")
+    target.write_text("separate edit\n")
+    link = cwd / "link.md"
+    git_symlink(cwd, link, "target.md")
+
+    status, preview = get(client, "git-diff", sid, path=link.name, untracked="1")
+    assert status == 200 and preview["patch"] == "+target.md"
+    assert post(client, "git", sid, action="stage", paths=[link.name])[0] == 200
+    assert git(cwd, "diff", "--cached", "--name-only").splitlines() == [link.name]
+    assert "target.md" in get(client, "git-diff", sid, path=link.name, staged="1")[1]["patch"]
+    assert post(client, "git", sid, action="unstage", paths=[link.name])[0] == 200
+    assert git(cwd, "diff", "--cached", "--name-only") == ""
+    git(cwd, "add", link.name)
+    link.unlink()
+    link.symlink_to("missing.md")
+    assert post(client, "git", sid, action="discard", paths=[link.name], confirm=True)[0] == 200
+    assert link.readlink() == Path("target.md")
+    assert target.read_text() == "separate edit\n"
+    (cwd / "directory-link").symlink_to(cwd.parent, target_is_directory=True)
+    assert get(client, "git-diff", sid, path="directory-link/file", untracked="1")[0] == 403
+
+
+def test_discard_retargeted_link_preserves_edit_to_its_new_target(client):
+    sid = create(client)
+    cwd = client.hub.cwd
+    git(cwd, "init", "-b", "main")
+    target = cwd / "second.txt"
+    target.write_text("original\n")
+    (cwd / "first.txt").write_text("first\n")
+    link = cwd / "current"
+    git_symlink(cwd, link, "first.txt")
+    git(cwd, "add", "first.txt", target.name, link.name)
+    git(cwd, "commit", "-m", "initial")
+    link.unlink()
+    link.symlink_to(target.name)
+    target.write_text("independent edit\n")
+
+    assert post(client, "git", sid, action="discard", paths=[link.name], confirm=True)[0] == 200
+    assert target.read_text() == "independent edit\n"
+    assert link.readlink() == Path("first.txt")
+
+
 def test_terminal_interaction_interrupt_and_owner_isolation(client):
     sid, other = create(client), create(client, True)
     status, terminal = post(client, "terminal", sid, action="start")

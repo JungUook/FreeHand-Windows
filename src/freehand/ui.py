@@ -1341,6 +1341,8 @@ class Interactive:
         self.snap_lock = threading.Lock()                 # one git at a time in the snapshot repository
         self._last_snap: threading.Event | None = None    # latest background snapshot, awaited by undo/rewind/diff
         self.asking: str | None = None                    # the question on screen in place of the input, by its title
+        self.status_cmd = hooks.StatusLineCommand(self.status_payload, cwd, on_update=self.refresh,
+                                                   idle=lambda: not self.busy)
         self.open(session_dir)
         self.setup_due = session.credentials_problem(self.agent.cfg) is not None   # the sign-in is offered once
         # `freehand "task"`: sent at once, or waiting in the input while the person signs in first
@@ -1364,6 +1366,7 @@ class Interactive:
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or self.cwd))
         self.snap_warned = False
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
+        self.status_cmd.trigger()
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "delivered":
@@ -1497,6 +1500,31 @@ class Interactive:
     def footer_parts(self) -> tuple[str, float | None, str]:
         head, tail = footer_parts(self.agent)
         return head, self.context_level(), tail
+
+    def status_payload(self) -> dict[str, Any]:
+        """What the status-line command gets on stdin: what the session already knows about itself (issue #697)."""
+        agent = self.agent
+        cfg, meta = agent.cfg, agent.meta
+        t0 = meta.get("t0")
+        elapsed = round(max(0.0, time.time() - float(t0)), 1) if isinstance(t0, (int, float)) else None
+        return {
+            "session": self.dir.name,
+            "cwd": str(self.cwd),
+            "model": cfg.get("model"),
+            "provider": cfg.get("provider"),
+            "effort": cfg.get("reasoning_effort"),
+            "last_context_tokens": meta.get("last_context_tokens", 0),
+            "context_window": cfg.get("context_window"),
+            "input_tokens": meta.get("input_tokens", 0),
+            "output_tokens": meta.get("output_tokens", 0),
+            "cost_usd": meta.get("cost_usd", 0.0),
+            "elapsed_s": elapsed,
+            "status": meta.get("status"),
+        }
+
+    def status_line_text(self) -> str | None:
+        """The latest line the user's status-line command printed, shown above the footer."""
+        return self.status_cmd.line()
 
     def interrupt(self) -> None:
         if self.busy:
@@ -1695,6 +1723,7 @@ class Interactive:
                     self.terminal_theme.close()
         finally:
             stopped.set()
+            self.status_cmd.close()
             if self.log is not None:
                 # prompt_toolkit turns line wrapping off while it draws and back on only in a "done" frame, which
                 # hold_screen skips; left off, every long line in the shell afterwards is cut at the edge.
@@ -1734,7 +1763,8 @@ class Interactive:
                     continue
                 prefill, self.prefill = self.prefill, ""
                 try:
-                    self.prompt.commands = self.menu_commands()
+                    self.prompt.skills = []
+                    self.prompt.commands = self.menu_commands(self.prompt.skills)
                 except Exception:  # noqa: BLE001  (a command file that cannot be read: the built-ins stay)
                     self.prompt.commands = COMMANDS
                 try:
@@ -1845,6 +1875,9 @@ class Interactive:
             if self.login():
                 self.say("Your message is back in the input: Enter sends it.", "dim")
             return None
+        if model_text is None and not stripped.startswith("/"):    # a skill named in the middle of the message
+            inline = usercommands.expand_inline(self.cwd, text, project=self.trusted(), taken=COMMANDS)
+            model_text = inline if inline != text else None
         model_text, images, labels, problems = self.compose(model_text or text)
         with self.queue_lock:
             if self.busy:
@@ -1914,11 +1947,14 @@ class Interactive:
         """Whether this folder's own instructions, skills and commands are used (decided when the session began)."""
         return self.agent.cfg.get("project_instructions", True) is not False
 
-    def menu_commands(self) -> dict[str, str]:
+    def menu_commands(self, skills: list[str] | None = None) -> dict[str, str]:
         """The `/` menu: Freehand's commands, then the ones that are messages (yours, the project's when it is
         trusted, the skills by name, /init and /review)."""
+        commands = usercommands.available(self.cwd, project=self.trusted(), taken=COMMANDS)
+        if skills is not None:
+            skills.extend("/" + c["name"] for c in commands if c["kind"] == "skill")
         mine = {"/" + c["name"]: c["description"] + (" (skill)" if c["kind"] == "skill" else "")
-                for c in usercommands.available(self.cwd, project=self.trusted(), taken=COMMANDS)}
+                for c in commands}
         return {**COMMANDS, **mine}
 
     def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None) -> None:
@@ -2111,6 +2147,7 @@ class Interactive:
         elapsed = time.time() - t0
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                       "elapsed_s": round(elapsed, 1)}, cwd=self.cwd, blocking=False)
+        self.status_cmd.trigger()
         if status == "context_full":
             self.renderer.close_turn(Text(f"The conversation no longer fits: {summary}. /context opens the transcript so "
                                           "you can cut it down (the model's own edits work the same way), /new starts a "
@@ -2225,7 +2262,8 @@ class Interactive:
         text = shown[pick]["text"]
         cut = self.cut_point(record, text, sum(1 for f in firsts[:pick] if f == firsts[pick]))
         changes: list[tuple[str, str]] = []
-        if record and record.get("commit") and not self.snaps.disabled:
+        if (record and record.get("commit") and not self.snaps.disabled
+                and self.snaps.has_checkpoint(record["commit"])):
             try:
                 changes = self.snaps.changes_since(record["commit"])
             except SnapshotError:
@@ -2248,11 +2286,11 @@ class Interactive:
         if "code" in what and record:
             try:
                 try:
-                    self.snaps.restore_to(record["commit"])
+                    self.snaps.restore_to(record["commit"], require_end=True)
                 except SnapshotConflict as exc:
                     if not self.overwrite_ok(exc):
                         return
-                    self.snaps.restore_to(record["commit"], force=True)
+                    self.snaps.restore_to(record["commit"], require_end=True, force=True)
             except SnapshotError as exc:
                 self.say(f"The files could not be restored: {exc}", "err")
                 return
@@ -2340,7 +2378,7 @@ class Interactive:
         last = entries[-1]
         changes = self.snaps.changes_since(last["commit"])
         if not changes:
-            self.snaps._save(entries[:-1])
+            self.snaps.drop(last["commit"])
             self.say(f"No file changes since before “{label_text(last)}”. /undo again to go further back.", "dim")
             return
         names = {"A": "remove (added)", "M": "restore", "D": "restore (deleted)"}
@@ -2514,6 +2552,7 @@ class Interactive:
                              f"{effort_label(self.agent.cfg.get('reasoning_effort'), offered)} "
                              f"({arg} takes {efforts_text(offered)})", "dim")
             self.say(f"Model: {self.agent.cfg['model']}")
+            self.status_cmd.trigger()
         elif cmd == "/fast":
             cfg = self.agent.cfg
             fast = providers.request_tier(cfg, plan_signs(cfg)) in ("fast", "priority")
@@ -2606,6 +2645,7 @@ class Interactive:
             elif arg:
                 self.say(f"{model} takes the effort {efforts_text(offered)}", "err")
             self.say(f"Reasoning effort: {effort_label(self.agent.cfg.get('reasoning_effort'), offered)}")
+            self.status_cmd.trigger()
         elif cmd == "/thinking":
             modes = Renderer.THINKING
             if not arg:

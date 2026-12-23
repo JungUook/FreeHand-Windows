@@ -261,7 +261,9 @@ def test_programs_cannot_be_opened_and_html_downloads_cannot_execute(client, lau
     sid = client.request("/api/sessions", {})[1]["id"]
     at = f"/api/sessions/{sid}"
     # Windows uses extensions, and chmod cannot turn a PDF into a program.
-    executables = ("exec.pdf.exe", "exec.bat", "exec.lnk") if server.os.name == "nt" else ("exec.pdf",)
+    executables = ["exec.pdf.exe", "exec.bat", "exec.lnk", "run.cmd", "run.ps1", "evil.url", "evil.hta", "setup.msi"]
+    if server.os.name != "nt":
+        executables.append("exec.pdf")
     for name in ("run.sh", "run.command", "evil.app", "evil.desktop", "evil.html", "macro.docm", *executables):
         path = client.hub.cwd / name
         path.write_text("<script>alert(1)</script>")

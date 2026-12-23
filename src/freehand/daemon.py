@@ -7,6 +7,7 @@ kept (and used) while it is working, so an update never cuts a running turn.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.client
 import json
@@ -16,9 +17,10 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from freehand.runtime import auth, filelock, pylaunch
 
@@ -57,11 +59,16 @@ def read_state() -> dict[str, Any] | None:
 
 
 def _call(state: dict[str, Any], path: str, body: dict[str, Any] | None = None, timeout: float = 3.0) -> Any:
-    base = state["url"].split("/?", 1)[0]
+    # The service secret belongs to this loopback endpoint only, including on machines with an HTTP proxy.
+    url = urllib.parse.urlsplit(state["url"])
+    if not url.port or url.scheme != "http" or url.netloc != f"127.0.0.1:{url.port}":
+        raise ValueError("Invalid local service address.")
+    base = f"http://{url.netloc}"
     req = urllib.request.Request(base + path, data=None if body is None else json.dumps(body).encode(),
                                  method="GET" if body is None else "POST",
                                  headers={"Authorization": f"Bearer {state['token']}", "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), auth._NoRedirect)
+    with opener.open(req, timeout=timeout) as resp:
         return json.loads(resp.read() or b"{}")
 
 
@@ -94,7 +101,40 @@ def stop() -> bool:
     return True
 
 
+@contextlib.contextmanager
+def _locked(name: str) -> Iterator[None]:
+    # A launcher waits for the daemon to publish. Never share its lock with the daemon.
+    directory = auth.home()
+    if not directory.is_dir():  # a simultaneous first launch can still be initializing this home
+        filelock.private_directory(directory)
+    with open(directory / name, "a") as lock:
+        filelock.flock(lock, filelock.LOCK_EX)
+        yield
+
+
+def _launch(command: list[str], cwd: Path, log: Any) -> None:
+    options = dict(cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=pylaunch.child_env())
+    if os.name != "nt":
+        subprocess.Popen(command, start_new_session=True, **options)
+        return
+    # Use a trusted launch directory and detach from the caller's console and job where permitted.
+    command.extend(["--cwd", str(cwd.resolve())])
+    options["cwd"] = str(auth.home())
+    flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+    try:
+        subprocess.Popen(command, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **options)
+    except PermissionError as exc:
+        if exc.winerror != 5:
+            raise
+        subprocess.Popen(command, creationflags=flags, **options)
+
+
 def ensure(cwd: Path) -> dict[str, Any]:
+    with _locked("web.start.lock"):
+        return _ensure(cwd)
+
+
+def _ensure(cwd: Path) -> dict[str, Any]:
     """The address of a background server of this build, started when there is none. {"url", "version", "reused",
     "stale"}: stale when an older build is kept because something is running in it."""
     from freehand import __version__
@@ -116,8 +156,10 @@ def ensure(cwd: Path) -> dict[str, Any]:
             return {"url": state["url"], "version": answer.get("version"), "reused": True, "stale": True}
         except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException):
             pass
-        end = time.time() + 10
-        while time.time() < end and ping(state) is not None:
+        end = time.monotonic() + 10
+        while ping(state) is not None:
+            if time.monotonic() >= end:
+                raise RuntimeError("The previous background server is still running.")
             time.sleep(0.1)
     auth.home().mkdir(parents=True, exist_ok=True, mode=0o700)
     log_path = auth.home() / "web.log"
@@ -130,13 +172,9 @@ def ensure(cwd: Path) -> dict[str, Any]:
     with os.fdopen(log_fd, "ab") as log:
         command = ([sys.executable, "web", "--daemon"] if getattr(sys, "frozen", False)
                    else pylaunch.module_command("freehand", "web", "--daemon"))
-        if os.name == "nt":
-            command.extend(["--cwd", str(cwd.resolve())])
-        subprocess.Popen(command, cwd=str(auth.home() if os.name == "nt" else cwd), stdin=subprocess.DEVNULL,
-                         env=pylaunch.child_env(), stdout=log, stderr=log, start_new_session=True,
-                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    end = time.time() + START_TIMEOUT_S
-    while time.time() < end:
+        _launch(command, cwd, log)
+    end = time.monotonic() + START_TIMEOUT_S
+    while time.monotonic() < end:
         state = read_state()
         if state and state.get("build") == build and ping(state) is not None:
             return {"url": state["url"], "version": __version__, "reused": False, "stale": False}
@@ -149,6 +187,29 @@ def ensure(cwd: Path) -> dict[str, Any]:
     except OSError:
         pass
     raise RuntimeError(f"the background server did not start; see {log_path}{detail}")
+
+
+def _remove_own_state(path: Path, tmp: Path) -> None:
+    # Windows readers may temporarily block a rename. Never retry against a newer server's registration.
+    for attempt in range(40):
+        with _locked("web.state.lock"):
+            current = read_state()
+            if not current or current.get("pid") != os.getpid():
+                return
+            if os.name != "nt":
+                path.unlink(missing_ok=True)
+                return
+            try:
+                path.replace(tmp)
+            except FileNotFoundError:
+                return
+            except PermissionError:
+                if attempt == 39:
+                    raise
+            else:
+                tmp.unlink(missing_ok=True)
+                return
+        time.sleep(0.025)
 
 
 def serve(cwd: Path) -> int:
@@ -168,8 +229,9 @@ def serve(cwd: Path) -> int:
         f.write(json.dumps(state))
         f.flush()
         os.fsync(f.fileno())
-    filelock.replace(tmp, path)
-    os.chmod(path, 0o600)
+    with _locked("web.state.lock"):
+        filelock.replace(tmp, path)
+        os.chmod(path, 0o600)
 
     def watch() -> None:
         while True:
@@ -195,7 +257,5 @@ def serve(cwd: Path) -> int:
             if c.worker:
                 c.worker.join(15)
         httpd.server_close()
-        current = read_state()
-        if current and current.get("pid") == os.getpid():
-            path.unlink(missing_ok=True)
+        _remove_own_state(path, tmp)
     return 0

@@ -80,6 +80,42 @@ def test_ping_treats_an_incomplete_response_as_unavailable(monkeypatch):
     assert daemon.ping({}) is None
 
 
+@pytest.mark.parametrize("address", ["http://example.invalid:8123/", "http://user@127.0.0.1:8123/",
+                                     "https://127.0.0.1:8123/", "http://127.0.0.1/"])
+def test_service_registration_is_loopback_only(monkeypatch, address):
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid local address reached the network")
+
+    monkeypatch.setattr(daemon.urllib.request, "build_opener", unexpected)
+    assert daemon.ping({"url": address, "token": "test"}) is None
+
+
+def test_local_service_does_not_use_a_proxy_or_forward_redirects(monkeypatch):
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    seen = []
+
+    class Service(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.path)
+            self.send_response(302 if self.path == "/api/ping" else 200)
+            self.send_header("Location", "/unrelated")
+            self.end_headers()
+
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("no_proxy", "")
+    with HTTPServer(("127.0.0.1", 0), Service) as httpd:
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            state = {"url": f"http://127.0.0.1:{httpd.server_port}/", "token": "test"}
+            assert daemon.ping(state) is None
+            assert seen == ["/api/ping"]
+        finally:
+            httpd.shutdown()
+            thread.join()
+
+
 @pytest.mark.parametrize("status", [409, 403, 500])
 def test_a_refused_shutdown_never_starts_a_second_server(tmp_path, monkeypatch, status):
     state = {"url": "http://127.0.0.1:1/?token=t", "token": "t"}
@@ -101,3 +137,58 @@ def test_a_refused_shutdown_never_starts_a_second_server(tmp_path, monkeypatch, 
         with pytest.raises(urllib.error.HTTPError) as error:
             daemon.ensure(tmp_path)
         assert error.value.code == status
+
+
+def test_concurrent_launchers_share_a_single_service(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        replies = list(pool.map(daemon.ensure, [tmp_path] * 3))
+    try:
+        assert len({reply["url"] for reply in replies}) == 1
+        assert sum(reply["reused"] for reply in replies) == 2
+    finally:
+        daemon.stop()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows sharing violations")
+@pytest.mark.parametrize("replaced", [False, True])
+def test_state_retirement_rechecks_ownership_after_sharing_error(monkeypatch, replaced):
+    from pathlib import Path
+    path = daemon.state_path()
+    tmp = path.with_name("retired")
+    state = {"url": "http://127.0.0.1/", "token": "test", "pid": os.getpid()}
+    path.write_text(json.dumps(state))
+    replace, attempts = Path.replace, []
+
+    def retry(self, target):
+        attempts.append(self)
+        if len(attempts) == 1:
+            if replaced:
+                path.write_text(json.dumps({**state, "pid": 1}))
+            raise PermissionError("reader still open")
+        return replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", retry)
+    daemon._remove_own_state(path, tmp)
+    assert not tmp.exists()
+    assert path.exists() == replaced
+    assert len(attempts) == (1 if replaced else 2)
+    if replaced:
+        assert daemon.read_state()["pid"] == 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process groups")
+def test_service_falls_back_when_parent_job_prevents_breakaway(tmp_path, monkeypatch):
+    import subprocess
+    calls = []
+
+    def launch(argv, **options):
+        calls.append(options["creationflags"])
+        if len(calls) == 1:
+            raise PermissionError(13, "access denied", None, 5)
+        assert argv[-2:] == ["--cwd", str(tmp_path.resolve())]
+
+    monkeypatch.setattr(daemon.subprocess, "Popen", launch)
+    daemon._launch(["freehand"], tmp_path, None)
+    flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+    assert calls == [flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, flags]

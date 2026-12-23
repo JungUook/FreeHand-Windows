@@ -90,7 +90,7 @@ const selectedFolder = () => {
   const { folder } = readState();
   return isFolder(folder) ? folder : null;
 };
-const lastFolder = () => selectedFolder() || os.homedir();
+const lastFolder = () => SMOKE ? app.getPath("userData") : selectedFolder() || os.homedir();
 const rememberFolder = (folder) => { if (folder === null || isFolder(folder)) remember({ folder }); };
 
 // Resolves to the page's address and whether a busy older build is still serving it.
@@ -133,7 +133,8 @@ function keepServer(bin) {
       const url = new URL(address);
       try {
         const reply = await fetch(`${url.origin}/api/ping`,
-          { headers: { Authorization: `Bearer ${url.searchParams.get("token")}` }, signal: AbortSignal.timeout(5000) });
+          { headers: { Authorization: `Bearer ${url.searchParams.get("token")}` },
+            redirect: "error", signal: AbortSignal.timeout(5000) });
         misses = reply.ok ? 0 : misses + 1;
         if (reply.ok && serviceStale) replace = (await reply.json()).busy === false;
       } catch {
@@ -217,6 +218,28 @@ function buildMenu() {
   ]));
 }
 
+async function smokeFrame(contents) {
+  let waiting;
+  for (let attempt = 0; attempt < 120; attempt++) {
+    waiting = await contents.executeJavaScript(`
+      document.getElementById('splash') ? 'opening animation' :
+      (typeof iconsAsking !== 'undefined' && iconsAsking) || document.querySelector('.setup-tile .initial')
+        ? 'service icons' : ''`);
+    if (!waiting) {
+      // A hidden window's last painted frame can still contain the initials the DOM just replaced.
+      await contents.executeJavaScript(`new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error('No paint')), 3000);
+        requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timeout); resolve(); }));
+      })`);
+      const image = await contents.capturePage();
+      const pixels = image.resize({ width: 96, height: 64 }).toBitmap();
+      if (pixels.some((value, i) => Math.abs(value - pixels[i % 4]) > 12)) return image;
+    }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  throw new Error(waiting ? `Still waiting for ${waiting}` : 'The desktop window stayed blank');
+}
+
 function createWindow(url) {
   allowedOrigin = new URL(url).origin;
   const bounds = readState().bounds || {};
@@ -229,7 +252,7 @@ function createWindow(url) {
     // on macOS the page draws its own top edge and the window's buttons sit in the sidebar
     ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" } : {}),
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false,
-                      sandbox: true },
+                      sandbox: true, backgroundThrottling: !SMOKE },
   });
   if (!app.isPackaged) {
     require("./development").install(win.webContents.session,
@@ -257,24 +280,33 @@ function createWindow(url) {
   });
   if (SMOKE) {
     win.webContents.once("did-finish-load", async () => {
-      await win.webContents.executeJavaScript("new Promise(resolve => {const started = Date.now(); " +
-        "const check = () => typeof view !== 'undefined' && view.overview || Date.now() - started > 10000 " +
-        "? resolve() : setTimeout(check, 100); check();})");
-      const report = await win.webContents.executeJavaScript(
-        "({title: document.title, page: Boolean(document.getElementById('app')), " +
-        "bridge: typeof window.freehandDesktop?.pickFolder, about: document.getElementById('about')?.textContent, " +
-        "headerButtons: document.querySelectorAll('.head-tools > button').length, " +
-        "workspaceOverview: Boolean(document.querySelector('.workspace-menu.icon')), " +
-        "ready: typeof view !== 'undefined' && Boolean(view.overview), " +
-        "signedIn: !location.search.includes('token=')})");
-      if (process.env.FREEHAND_DESKTOP_SHOT) {        // a picture of the window, for looking at a build
-        await win.webContents.executeJavaScript("new Promise(resolve => { const started = Date.now(); " +
-          "const check = () => !document.getElementById('splash') || Date.now() - started > 6000 " +
-          "? requestAnimationFrame(() => requestAnimationFrame(resolve)) : setTimeout(check, 80); check(); })");
-        fs.writeFileSync(process.env.FREEHAND_DESKTOP_SHOT, (await win.webContents.capturePage()).toPNG());
+      let passed = false;
+      try {
+        await win.webContents.executeJavaScript("new Promise(resolve => {const started = Date.now(); " +
+          "const check = () => typeof view !== 'undefined' && view.overview || Date.now() - started > 10000 " +
+          "? resolve() : setTimeout(check, 100); check();})");
+        const report = await win.webContents.executeJavaScript(
+          "({title: document.title, page: Boolean(document.getElementById('app')), " +
+          "bridge: typeof window.freehandDesktop?.pickFolder, about: document.getElementById('about')?.textContent, " +
+          "headerButtons: document.querySelectorAll('.head-tools > button').length, " +
+          "workspaceOverview: Boolean(document.querySelector('.workspace-menu.icon')), " +
+          "ready: typeof view !== 'undefined' && Boolean(view.overview), " +
+          "signedIn: !location.search.includes('token=')})");
+        const frame = await smokeFrame(win.webContents);
+        if (process.env.FREEHAND_DESKTOP_SHOT) fs.writeFileSync(process.env.FREEHAND_DESKTOP_SHOT, frame.toPNG());
+        console.log(JSON.stringify(report));
+        passed = report.page && report.ready && report.bridge === "function";
+      } catch (error) {
+        console.error("The desktop smoke check could not capture a rendered page.");
+        if (error.message === "Still waiting for service icons") console.error("Service icons still show initials.");
       }
-      console.log(JSON.stringify(report));
-      app.exit(report.page && report.ready && report.bridge === "function" ? 0 : 1);
+      // Only this smoke profile owns the service. Release its installed executable before uninstalling.
+      try {
+        await callService("/api/shutdown", {});
+        app.exit(passed ? 0 : 1);
+      } catch {
+        app.exit(1);
+      }
     });
   }
   if (!SMOKE) {
@@ -337,7 +369,10 @@ if (process.platform === "win32" && !DEVELOPMENT) app.setAppUserModelId("local.f
 if (SMOKE) {
   // Set an isolated profile before requesting the instance lock, even when no Windows profile is registered.
   process.once("uncaughtException", () => { console.error("Desktop smoke test failed."); app.exit(1); });
-  app.setPath("userData", fs.mkdtempSync(path.join(os.tmpdir(), "freehand-smoke-")));
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "freehand-smoke-"));
+  app.setPath("userData", profile);
+  process.env.FREEHAND_HOME = path.join(profile, "home");
+  process.env.FREEHAND_WEB_IDLE_S = "45";
 } else if (process.platform === "win32" && !DEVELOPMENT) {
   // Electron's appData lookup can throw for redirected profiles. Keep drafts from the previous local build.
   const roaming = process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming");
@@ -376,7 +411,7 @@ function assertTrusted(event) {
 }
 async function callService(route, body, url = address) {
   const base = new URL(url);
-  const result = await fetch(base.origin + route, { method: body === undefined ? "GET" : "POST",
+  const result = await fetch(base.origin + route, { method: body === undefined ? "GET" : "POST", redirect: "error",
     headers: { Authorization: `Bearer ${base.searchParams.get("token")}`, "Content-Type": "application/json" },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(10000) });
   const data = await result.json();
@@ -415,9 +450,9 @@ async function restartService(stop = true, bin = serviceBin) {
     }
     const server = await startServer(bin);
     serviceStale = server.stale;
-    if (server.stale && server.url === address) {
-      showServiceUpdate();
-      return;                                         // it became busy again: leave its page and stream in place
+    if (server.url === address && (!stop || server.stale)) {
+      if (server.stale) showServiceUpdate();
+      return;  // The same service recovered or became busy again. Preserve its page and stream.
     }
     address = server.url;
     allowedOrigin = new URL(address).origin;

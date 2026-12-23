@@ -220,7 +220,6 @@ class Controller:
         self.pending: dict[str, Any] = {}       # settings chosen mid-turn take effect once it is over
         self.tail: threading.Event | None = None          # set to stop reading the running command's output
         self._last_snap: threading.Event | None = None    # latest background snapshot, awaited by undo/rewind/branch
-        self._turn_tools = 0                              # tools started in this turn (0 -> files unchanged)
         self.retry: dict[str, Any] | None = None
         self.doing: dict[str, Any] | None = None          # what a working turn is at now, for Activity to show
         self.transport_notice: dict[str, Any] | None = None
@@ -229,6 +228,7 @@ class Controller:
         self.titling = False
         self.asked_at = 0.0                               # when the person last sent a message that started a turn
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
+        self._reply_start = 0                             # journal offset before the current call
         # Another Freehand process (the terminal, a second server) may run a turn of this session: it holds the
         # session's lock, and what it does goes into the journal. A watcher follows it for the page.
         self.elsewhere = self.locked_elsewhere()
@@ -269,6 +269,10 @@ class Controller:
                 self.transport_notice = dict(event)
             elif kind in ("model_call", "turn_end"):
                 self.transport_notice = None
+            if kind == "text":                        # with its number, for a page that opens between two of them
+                self._said += event["delta"]
+            elif kind in ("turn_end", "retry", "transport_fallback"):
+                self._said = ""
             self.seq += 1
             event = {**event, "seq": self.seq}
             self.buffer.append(event)
@@ -278,6 +282,38 @@ class Controller:
                 listener(event)
             except Exception:  # noqa: BLE001  (an interface that went away must not stop the turn)
                 pass
+
+    def _reply_written(self, start: int, size: int) -> bool:
+        # The agent appends to items before writing the assistant record. Only the latter is visible to history.
+        if size <= start:
+            return False
+        with (self.dir / "log" / "journal.jsonl").open("rb") as stream:
+            stream.seek(start)
+            while stream.tell() < size:
+                line = stream.readline(size - stream.tell())
+                if not line:
+                    break
+                try:
+                    event = json.loads(line)
+                    if isinstance(event, dict) and event.get("kind") == "assistant":
+                        return True
+                except ValueError:
+                    continue  # a partial record is not visible to history either
+        return False
+
+    def opening_history(self, recent: bool) -> dict[str, Any] | None:
+        # A reply can move from the live buffer to the journal while a page is being read. Retry that handoff,
+        # not every text delta, and never hold the stream lock during disk I/O.
+        for _ in range(3):
+            size = self._journal_size()
+            page = self.history_page() if recent else {"history": history(self.dir)}
+            with self.lock:
+                said, start, seq = self._said, self._reply_start, self.seq
+            if said and self._reply_written(start, size):
+                said = ""
+            if size == self._journal_size():
+                return {**page, "said": said, "seq": seq}
+        return None
 
     def replay_after(self, last_seq: int) -> list[dict[str, Any]] | None:
         """Events emitted after *last_seq* when still in the ring buffer, or None if the gap is too old."""
@@ -448,21 +484,22 @@ class Controller:
         if kind == "sessions_started":
             self.emit({"type": kind, **data})
         elif kind == "model_call":
-            self._said, self._said_at = "", len(self.agent.items)
+            start = self._journal_size()
+            with self.lock:
+                self._said, self._said_at = "", len(self.agent.items)
+                self._reply_start = start
             self.emit({"type": "model_call", "turn": data.get("turn")})
         elif kind == "stream":
             if self.retry:
                 self.emit({"type": "retry_end"})
             event, d = data["event"], data["data"]
             if event == "response.output_text.delta":
-                self._said += d.get("delta", "")
                 self.emit({"type": "text", "delta": d.get("delta", "")})
             elif event == "response.reasoning_summary_text.delta":
                 self.emit({"type": "reasoning", "delta": d.get("delta", "")})
             elif event in ("response.output_item.done", "response.completed", "response.reasoning_summary_part.done"):
                 self.emit({"type": "block_end"})
         elif kind == "tool_start":
-            self._turn_tools += 1
             self.emit({"type": "tool_start", "name": data["name"], "args": data["args"]})
             if data["name"] == "bash":
                 self.follow_output()
@@ -490,10 +527,8 @@ class Controller:
             self.emit({"type": "user", "text": text, "queued": True,
                        "queue_id": entry.get("id") if entry else None, "images": len(pictures), "pictures": pictures})
         elif kind == "retry":
-            self._said = ""                               # the call streams the whole reply again
             self.emit({"type": "retry", **data})
         elif kind == "transport_fallback":
-            self._said = ""
             self.emit({"type": kind, **data})
         elif kind == "tier_notice":
             self.emit({"type": kind, "message": data["message"]})
@@ -589,7 +624,7 @@ class Controller:
             self.busy = True
             self.asked_at = time.time()
         if not cycle:
-            self.emit({"type": "user", "text": text, "images": len(images or []), "n": len(self.asked())})
+            self.emit({"type": "user", "text": text, "images": len(images or []), "n": self.asked_count()})
         self.worker = threading.Thread(target=self.work, args=(text, images or []), name="freehand-turn", daemon=True)
         self.worker.start()
         return "started"
@@ -644,13 +679,18 @@ class Controller:
         """The messages the person sent as turns (not the ones delivered mid-turn), oldest first."""
         return [e for e in export.timeline(self.dir) if e["kind"] == "user" and not e.get("queued")]
 
+    def asked_count(self) -> int:
+        """How many messages the person sent as turns, without rebuilding the timeline."""
+        cached = self.history_index.asked_count()
+        return export.asked_count(self.dir) if cached is None else cached
+
     def work(self, text: str, images: list[tuple[str, bytes]]) -> None:
         cycle = self.cycle
         try:
             message = cycle.advance() if cycle else text
             while message:
                 if cycle:
-                    self.emit({"type": "user", "text": message, "images": 0, "n": len(self.asked())})
+                    self.emit({"type": "user", "text": message, "images": 0, "n": self.asked_count()})
                 if not self.turn(message, images):
                     break
                 if cycle:
@@ -672,7 +712,7 @@ class Controller:
                         entry = self.forget_waiting(message, mode)
                         self.emit({"type": "user", "text": message, "images": len(images),
                                    "queue_id": entry.get("id") if entry else None,
-                                   "pics": [p["image_url"] for p in parts], "n": len(self.asked())})
+                                   "pics": [p["image_url"] for p in parts], "n": self.asked_count()})
                     else:
                         break
         except OSError:
@@ -731,17 +771,43 @@ class Controller:
     def turn(self, text: str, images: list[tuple[str, bytes]]) -> bool:
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         asked, at, sent = text, len(self.agent.items), time.time()
-        snap: dict[str, Any] = {}
-        self._turn_tools = 0
+        tools_before = self.agent.meta["tool_calls"]
+        entry = {"items": at, "commit": None, "text": asked[:4000], "time": sent}
+        slot: int | None = None
+        snap: dict[str, str | None] = {}
 
         def record(commit: str | None) -> None:
-            snap["commit"] = commit
             with self.lock:
-                self.save_messages(self.messages()
-                                   + [{"items": at, "commit": commit, "text": asked[:4000], "time": sent}])
-        # the snapshot of the files is taken while the model is first called: commands wait for it, the model does not
+                snap["commit"] = commit
+                records = self.messages()
+                if slot is None:
+                    self.save_messages(records + [{**entry, "commit": commit}])
+                    return
+                # The reply finished first. Only fill in its own placeholder, never a later message's.
+                if commit and slot < len(records) and records[slot] == entry:
+                    records[slot]["commit"] = commit
+                    self.save_messages(records)
+            if commit:
+                self.snaps.finish(commit, commit)
+
+        def finish_text() -> None:
+            # Whichever finishes last closes the checkpoint. No command ran, so later edits are never this turn's.
+            nonlocal slot
+            with self.lock:
+                if "commit" not in snap:
+                    # Session ordering and rewind need this message as soon as the reply goes idle.
+                    records = self.messages()
+                    slot = len(records)
+                    self.save_messages(records + [entry])
+                commit = snap.get("commit")
+            if commit:
+                self.snaps.finish(commit, commit)
+
+        # Consecutive replies may finish before their checkpoints. Keep the records in message order without
+        # delaying the next model call; commands still wait for their own checkpoint.
         stop = self._snapshot_stop
-        ready = self.snaps.checkpoint_async(asked.splitlines()[0][:80], record, stop=stop)
+        ready = self.snaps.checkpoint_async((asked.splitlines() or [""])[0][:80], record,
+                                            stop=stop, after=self._last_snap)
         self._last_snap = ready
         self.agent.tools_gate = ready
         parts = []
@@ -781,6 +847,9 @@ class Controller:
             return False
 
         def finish_snapshot() -> bool:
+            if self.agent.meta["tool_calls"] == tools_before:
+                finish_text()
+                return not stop.is_set()
             # The model can finish (or fail) before Git. Its cancellation flag no longer controls this wait.
             while not ready.wait(.05):
                 if stop.is_set():
@@ -797,9 +866,11 @@ class Controller:
         except (Cancelled, KeyboardInterrupt):
             stop.set()
             # Keep undo for short interrupted edits, but never let a slow final diff trap Stop.
-            if ready.is_set() and self._turn_tools > 0:
+            if ready.is_set() and self.agent.meta["tool_calls"] > tools_before:
                 with self.snaps.cancellable(None, deadline=time.monotonic() + 1):
                     self.report_changes(snap.get("commit"))
+            else:
+                finish_text()
             return interrupted()
         except SessionBusy:
             stop.set()
@@ -873,10 +944,12 @@ class Controller:
             # A completed snapshot wait can release the worker immediately. Never cancel the next turn.
             self.agent.cancel()
 
-    def _wait_snapshot(self) -> None:
+    def _wait_snapshot(self, timeout: float = 1) -> None:
         snap = self._last_snap
-        if snap is not None and not snap.wait(1):
+        if snap is not None and not snap.wait(1 if self._snapshot_stop.is_set() else timeout):
             raise ControlError("The previous checkpoint is still closing. Try again in a moment.")
+        if self.busy or self._last_snap is not snap:
+            raise ControlError("The conversation changed while waiting for a checkpoint. Try again.")
 
     def idle(self) -> None:
         if self.busy:
@@ -1018,15 +1091,16 @@ class Controller:
 
     def rewind_preview(self, n: int) -> dict[str, Any]:
         self.idle()
-        shown, records = self.asked(), self.messages()
-        if not 0 <= n < len(shown):
+        count, records = self.asked_count(), self.messages()
+        if not 0 <= n < count:
             raise ControlError("There is no such message to go back to.")
-        at = n - (len(shown) - len(records))
+        at = n - (count - len(records))
         record = records[at] if 0 <= at < len(records) else None
         if self._last_snap is not None and not self._last_snap.is_set():
             return {"files": [],
                     "off": "The file checkpoint is still being saved. Only the conversation will be undone."}
-        if self.snaps.disabled or not record or not record.get("commit"):
+        if (self.snaps.disabled or not record or not record.get("commit")
+                or not self.snaps.has_checkpoint(record["commit"])):
             return {"files": [], "off": self.snaps.disabled or "No saved file checkpoint for this message."}
         try:
             return {"files": self.snaps.preview_restore_to(record["commit"])}
@@ -1050,7 +1124,8 @@ class Controller:
         text = shown[n]["text"]
         cut = self.cut_point(record, text, sum(1 for f in firsts[:n] if f == firsts[n]))
         changes: list[tuple[str, str]] = []
-        if record and record.get("commit") and not self.snaps.disabled:
+        if (record and record.get("commit") and not self.snaps.disabled
+                and self.snaps.has_checkpoint(record["commit"])):
             try:
                 changes = self.snaps.changes_since(record["commit"])
             except SnapshotError:
@@ -1113,7 +1188,8 @@ class Controller:
         and so are the files in the folder: both sessions work on them."""
         if self.busy:
             raise ControlError("This waits until the model is done.")
-        self._wait_snapshot()
+        # Several completed text turns may still be saving in order. A branch must copy a consistent index.
+        self._wait_snapshot(timeout=8)
         shown = self.asked()
         if not 0 <= n < len(shown):
             raise ControlError("There is no such reply to branch from.")

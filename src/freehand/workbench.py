@@ -190,6 +190,21 @@ def git_root(cwd: Path) -> Path:
     return Path(read_git(cwd, "rev-parse", "--show-toplevel", names=[]).strip()).resolve()
 
 
+def git_entry(root: Path, raw: str) -> Path:
+    """Git tracks the link at the selected path. Its target may be missing or outside the repository."""
+    require(isinstance(raw, str) and not any(ord(c) < 32 for c in raw), "Invalid path.")
+    path = root / local(Path(raw))
+    require(path.is_relative_to(root) and ".." not in path.parts, "That path is outside this working folder.", 403)
+    if os.name == "nt":
+        require(all(":" not in part and not part.endswith((" ", ".")) for part in path.relative_to(root).parts),
+                "Invalid Windows path.", 403)
+    try:
+        safepath.check_within(root, path, allow_root=True)
+    except safepath.OutsideRoot:
+        raise WorkbenchError("Git does not traverse symbolic links.", 403) from None
+    return path
+
+
 def status_rows(root: Path, names: list[str]) -> list[dict]:
     """`git status`, read only. Submodules are compared by the commit they are at, not by running a status in each
     (their own config is not read). A changed file whose attributes name a filter that was turned off is marked
@@ -571,10 +586,14 @@ class Workbench:
             return {"patch": patch[:400_000], "cut": len(patch) > 400_000}
         if action == "git-diff":
             root = git_root(cwd)
-            path = inside(root, data.get("path") or ".", exists=False).relative_to(root).as_posix()
+            file = git_entry(root, data.get("path") or ".")
+            path = file.relative_to(root).as_posix()
             staged = data.get("staged") == "1"
-            if data.get("untracked") == "1":
-                file = inside(root, path)
+            if data.get("untracked") == "1" and file.is_symlink():
+                patch = "+" + os.readlink(file)
+            elif data.get("untracked") == "1":
+                require(not safepath.is_link(file), "Cannot preview a linked path.", 403)
+                require(file.exists(), "That path no longer exists.", 404)
                 require(file.is_file() and file.stat().st_size <= 1_000_000,
                   "This file is too large to show as a diff.")
                 try:
@@ -826,7 +845,7 @@ class Workbench:
             operation = data.get("action")
             paths = data.get("paths") or []
             require(isinstance(paths, list) and all(isinstance(p, str) for p in paths), "Invalid paths.")
-            paths = [inside(root, p, exists=False).relative_to(root).as_posix() for p in paths]
+            paths = [git_entry(root, p).relative_to(root).as_posix() for p in paths]
             ref = str(data.get("branch") or "")
             if operation in ("stage", "unstage", "discard"):
                 require(paths, "Select at least one file.")
