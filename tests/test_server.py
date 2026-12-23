@@ -394,8 +394,12 @@ def test_the_web_command_prints_its_address_as_json_and_stops_on_an_interrupt(tm
     import sys
     argv = [sys.executable, "-m", "freehand", "web", "--json"]
     if os.name == "nt":
-        # SIGINT cannot be sent via Popen on Windows. Give this process its own terminal for Ctrl+C.
+        # A CI runner's ignore-Ctrl+C flag survives even in a new PTY. Enable delivery only in the child.
         from winpty import PtyProcess
+        entry = ("import ctypes, runpy, sys; "
+                 "ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False) or sys.exit(1); "
+                 "runpy.run_module('freehand', run_name='__main__', alter_sys=True)")
+        argv[1:3] = ["-c", entry]
         proc = PtyProcess.spawn(argv, cwd=str(tmp_path), dimensions=(24, 240))
         proc.fileobj.settimeout(20)
     else:

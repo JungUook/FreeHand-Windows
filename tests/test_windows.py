@@ -258,6 +258,19 @@ def test_shell_policy_preserves_windows_roots_and_does_not_mutate(tmp_path):
     assert proc.wait(5) != 0
 
 
+def test_console_read_preserves_every_utf8_character_across_read_boundaries(tmp_path):
+    from freehand import windows_terminal as win
+    # A fixed byte stream makes reads split both three- and four-byte characters independent of pipe timing.
+    text = "가🍊" * 10000
+    path = tmp_path / "output"
+    path.write_bytes(text.encode())
+    console = object.__new__(win.Console)
+    console.reader = os.open(path, os.O_RDONLY | os.O_BINARY)
+    received = []
+    console.read(received.append)
+    assert "".join(received) == text
+
+
 def test_console_decodes_split_characters(tmp_path, monkeypatch):
     from freehand import terminals
     from repl_driver import wait_until
@@ -266,7 +279,9 @@ def test_console_decodes_split_characters(tmp_path, monkeypatch):
     try:
         term.write("echo ready-$((40+2))\n")
         wait_until(lambda: "ready-42" in term.read()["output"])
-        term.write(f"""'{Path(sys.executable).as_posix()}' -c "print(chr(44032)*60000);print('end-'+str(6*7))"\n""")
+        # Python 3.10's Windows console writer corrupts a single 180 KB write before ConPTY sees it.
+        script = "for _ in range(10): print(chr(44032)*6000, end='', flush=True)"
+        term.write(f"""'{Path(sys.executable).as_posix()}' -c "{script}" && echo end-$((6*7))\n""")
         wait_until(lambda: "end-42" in term.read()["output"], timeout=40)
         text = term.read()["output"]
         # ConPTY may repaint rows when scrolling, but must not lose or corrupt their contents.

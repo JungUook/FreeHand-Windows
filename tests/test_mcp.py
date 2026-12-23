@@ -236,8 +236,10 @@ def test_persistent_server_timeout_and_closed_stdout_report_mcp_error(tmp_path, 
         "            os.close(1)\n"
         "            time.sleep(15)\n"
     )
+    # The closing server must be the only writer. Windows venv launchers can retain the pipe.
+    python = sys._base_executable if sys.platform == "win32" else sys.executable
     assert cli.main(["mcp", "add", "slow", "--persistent", "--", sys.executable, str(slow)]) == 0
-    assert cli.main(["mcp", "add", "closes", "--persistent", "--", sys.executable, str(closes)]) == 0
+    assert cli.main(["mcp", "add", "closes", "--persistent", "--", python, str(closes)]) == 0
     capsys.readouterr()
     known = session.load_settings()["mcp_servers"]
     socks = [mcp._socket_path("slow", known["slow"]), mcp._socket_path("closes", known["closes"])]
