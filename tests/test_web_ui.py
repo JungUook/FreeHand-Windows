@@ -449,8 +449,10 @@ def test_file_link_style_does_not_style_type_icons_as_code_or_reserve_menu_space
 
 
 def test_restored_images_wait_and_belong_to_original_draft(page):
+    # Background requests must not replace the pending image's resolver.
     page.eval("view.session='original'; window.realFetch=fetch; "
-              "fetch=()=>new Promise(resolve=>window.finishImage=resolve); "
+              "fetch=(url,init)=>url==='/api/sessions/original/images/0000.png' "
+              "? new Promise(resolve=>window.finishImage=resolve) : realFetch(url,init); "
               "window.restoreImages=attachStored(['0000.png']); void 0")
     assert page.eval("$('send').disabled")
     page.eval("keepDraft(); view.session='other'; bringDraft(); "
@@ -459,6 +461,7 @@ def test_restored_images_wait_and_belong_to_original_draft(page):
     assert page.eval("view.images.length") == 0
     page.eval("view.session='original'; bringDraft()")
     assert page.eval("view.images.length") == 1
+    assert page.eval("atob(view.images[0].data)") == "image"
     assert not page.eval("$('send').disabled")
     page.eval("fetch=realFetch; view.session=null")
 
