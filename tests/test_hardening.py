@@ -1,6 +1,7 @@
 """Security hardening, proxy fallback, locks, hooks, doctor, gc, catalog sync & persistent MCP."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shlex
@@ -13,6 +14,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -415,36 +417,26 @@ def test_an_interrupted_save_leaves_the_previous_session_files(kind, tmp_path, i
     c = hub.create(None)
     c.save_messages([{"text": "first"}])
     session.set_title(c.dir, "Before")
-    real_write = Path.write_text
+    real_fdopen = os.fdopen
 
-    def cut_off(self, data, *args, **kwargs):                     # killed halfway through the write
-        real_write(self, data[: len(data) // 2], *args, **kwargs)
-        raise KeyboardInterrupt
+    @contextlib.contextmanager
+    def interrupted(fd, *args, **kwargs):
+        with real_fdopen(fd, *args, **kwargs) as stream:
+            def partial(data):
+                stream.write(data[:len(data) // 2])
+                raise KeyboardInterrupt
 
-    if os.name == "nt":
-        import contextlib
-        from types import SimpleNamespace
-        real_fdopen = os.fdopen
+            yield SimpleNamespace(write=partial)
 
-        @contextlib.contextmanager
-        def interrupted(fd, *args, **kwargs):
-            with real_fdopen(fd, *args, **kwargs) as stream:
-                def partial(data):
-                    stream.write(data[:len(data) // 2])
-                    raise KeyboardInterrupt
-                yield SimpleNamespace(write=partial)
-        monkeypatch.setattr(os, "fdopen", interrupted)
-    else:
-        monkeypatch.setattr(Path, "write_text", cut_off)
-    with pytest.raises(KeyboardInterrupt):
-        if kind == "title":
-            session.set_title(c.dir, "After")
-        else:
-            c.save_messages([{"text": "first"}, {"text": "second"}])
-    if os.name == "nt":
-        monkeypatch.setattr(os, "fdopen", real_fdopen)
-    else:
-        monkeypatch.setattr(Path, "write_text", real_write)
+    # Session saves write through a private file descriptor on every platform.
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fdopen", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            if kind == "title":
+                session.set_title(c.dir, "After")
+            else:
+                c.save_messages([{"text": "first"}, {"text": "second"}])
+    assert not list(c.dir.glob(".*.tmp"))
     assert session.info(c.dir).get("title") == "Before"
     assert c.messages() == [{"text": "first"}]
 
