@@ -20,11 +20,13 @@ def documentation(path):
     return p.parts[0] == 'docs' and p.suffix.lower() in {'.md', '.png', '.jpg', '.jpeg', '.svg', '.webp', '.gif'}
 
 
+def ordinary_ci(event_name, ref, workflow):
+    return workflow == 'CI' and (event_name == 'pull_request' or (event_name == 'push' and ref == 'refs/heads/main'))
+
+
 def full_checks(event_name, ref, workflow, event, changed):
     # Reusable release checks must validate the release ref even when its last change was documentation.
-    if workflow != 'CI' or event_name not in {'push', 'pull_request'}:
-        return True
-    if event_name == 'push' and ref != 'refs/heads/main':
+    if not ordinary_ci(event_name, ref, workflow):
         return True
     if event_name == 'pull_request':
         base = event.get('pull_request', {}).get('base', {}).get('sha')
@@ -134,10 +136,11 @@ def main():
         return 0
     if sys.argv[1:] == ['scope']:
         event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
-        full = full_checks(os.environ['GITHUB_EVENT_NAME'], os.environ['GITHUB_REF'], os.environ['GITHUB_WORKFLOW'],
-                           event, changed_files)
+        trigger = os.environ['GITHUB_EVENT_NAME'], os.environ['GITHUB_REF'], os.environ['GITHUB_WORKFLOW']
+        full = full_checks(*trigger, event, changed_files)
         with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
             output.write(f'full={str(full).lower()}\n')
+            output.write(f'windows_only={str(ordinary_ci(*trigger)).lower()}\n')
         print('Full checks required' if full else 'Documentation-only: quick checks are sufficient')
         return 0
     if sys.argv[1:] == ['result']:

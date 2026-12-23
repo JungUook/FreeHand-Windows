@@ -1,7 +1,8 @@
 # CI: fast feedback, complete checks
 
-The normal entry point is [CI](../.github/workflows/ci.yml). It runs for every PR and every push to `main`.
-The release workflows reuse it **on the release commit**, not on an unrelated green revision of `main`.
+[CI](../.github/workflows/ci.yml) runs on Windows for every PR and every push to `main`.
+For code changes, all 11 jobs run on Windows. Release workflows reuse CI **on the release commit** and
+also run core and browser tests on Linux and macOS, plus Linux installation, desktop and runtime checks.
 
 ```text
 change scope ──┐
@@ -12,11 +13,11 @@ quick checks ──┴─► core + browser + runtime/install/dependencies ─�
 
 | Check | Coverage |
 | --- | --- |
-| Quick checks | Python/JS/workflow syntax, CI contracts, documentation assets, wheel and sdist builds; runs once |
-| Core | Backend and Node tests on Linux, macOS and Windows with Python 3.10 and 3.14, three shards each |
-| Browser | Chrome journeys and UI interactions on Linux, macOS and Windows, three shards each on Python 3.10 |
-| Runtime / install / dependencies | Python 3.9 imports, Linux and Windows CLI installs, desktop audit and smoke test |
-| CI result | Always runs; verifies that every applicable job succeeded and writes a readable summary |
+| Quick checks | Python, JS and workflow syntax, CI contracts, documentation assets, wheel and sdist builds |
+| Core | Backend and Node tests with Python 3.10 and 3.14, three shards each |
+| Browser | Chrome journeys and UI interactions, three shards on Python 3.10 |
+| Runtime / install / dependencies | Python 3.9 imports, CLI installation, desktop audit and smoke test |
+| CI result | Verifies that every applicable job succeeded and writes a summary |
 
 Core and browser are disjoint test sets. The default `pytest -q` still runs their union. CI does not retry failed
 tests automatically, turn errors into warnings, or accept a missing browser. JUnit results and the 20 slowest test

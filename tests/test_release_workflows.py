@@ -36,27 +36,50 @@ def test_publishers_require_the_shared_checks_on_the_release_ref(workflow, publi
     assert "ref:" not in source
 
 
+def test_windows_ci_keeps_cross_platform_checks_for_releases():
+    source = (WORKFLOWS / "ci.yml").read_text()
+    scope = job(source, "scope")
+    for name in ("scope", "quality", "result"):
+        assert "runs-on: windows-latest" in job(source, name)
+    for key, checks, platforms in [
+        ("test_os", ("core", "browser"), ["ubuntu-latest", "macos-latest", "windows-latest"]),
+        ("package_os", ("install-script", "desktop-dependencies"), ["ubuntu-latest", "windows-latest"]),
+    ]:
+        definition = " ".join(scope.split(f"{key}: >-", 1)[1].split("}}", 1)[0].split())
+        assert definition == ("${{ steps.scope.outputs.windows_only == 'true' && '[\"windows-latest\"]' "
+                              f"|| '{json.dumps(platforms, separators=(',', ':'))}'")
+        for name in checks:
+            section = job(source, name)
+            assert "os: ${{ fromJSON(needs.scope.outputs." + key + ") }}" in section
+            assert "runs-on: ${{ matrix.os }}" in section
+    runtime = "steps.scope.outputs.windows_only == 'true' && 'windows-latest' || 'ubuntu-latest'"
+    assert "runtime_os: ${{ " + runtime + " }}" in scope
+    assert "runs-on: ${{ needs.scope.outputs.runtime_os }}" in job(source, "runtime-python39")
+
+
 def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dependencies():
     source = (WORKFLOWS / "ci.yml").read_text()
     assert "  workflow_call:\n" in source
     tests = job(source, "core")
-    assert "os: [ubuntu-latest, macos-latest, windows-latest]" in tests
     assert 'python: ["3.10", "3.14"]' in tests
     assert "pytest -q --suite=core" in tests
     quality = job(source, "quality")
     for command in ("pyflakes src tests .github/scripts", "node --check", "uv build", "actionlint"):
         assert command in quality
+    assert quality.index("Get-FileHash") < quality.index("Expand-Archive") < quality.index("actionlint.exe")
+    assert "-Algorithm SHA256" in quality and re.search(r"\$expected = '[a-f0-9]{64}'", quality)
     browser = job(source, "browser")
     assert "--suite=browser --require-browser" in browser
-    assert "os: [ubuntu-latest, macos-latest, windows-latest]" in browser
     assert "shard: [1, 2, 3]" in browser
     assert "--shard=${{ matrix.shard }}/3" in browser
     assert "--python 3.9" in job(source, "runtime-python39")
     assert 'sh install.sh' in job(source, "install-script")
     dependencies = job(source, "desktop-dependencies")
-    commands = ("npm ci", "python3 ../.github/scripts/npm_audit.py", "npm run test:build-deps", "npm run test:updates")
+    commands = ("npm ci", "python -I ../.github/scripts/npm_audit.py",
+                "npm run test:build-deps", "npm run test:updates")
     positions = [dependencies.index(command) for command in commands]
     assert positions == sorted(positions)
+    assert "if:" not in dependencies[positions[1]:positions[2]]
     assert "--omit" not in dependencies
     assert "continue-on-error" not in source
 
@@ -64,7 +87,6 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
 def test_windows_installs_are_isolated_and_the_desktop_must_render():
     source = (WORKFLOWS / "ci.yml").read_text()
     install = job(source, "install-script")
-    assert "os: [ubuntu-latest, windows-latest]" in install
     powershell = install.split("shell: powershell", 1)[1]
     for variable in ("FREEHAND_HOME", "UV_TOOL_DIR", "UV_TOOL_BIN_DIR"):
         assert variable + ": ${{ runner.temp }}/" in powershell
@@ -72,7 +94,6 @@ def test_windows_installs_are_isolated_and_the_desktop_must_render():
     assert "GetEnvironmentVariable('Path', 'User')" in powershell
     assert "& $cli --version" in powershell and "& $cli update" in powershell
     desktop = job(source, "desktop-dependencies")
-    assert "os: [ubuntu-latest, windows-latest]" in desktop
     assert desktop.index("uv sync --locked --all-extras") < desktop.index("npm.cmd run smoke")
 
 

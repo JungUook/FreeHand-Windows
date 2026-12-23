@@ -274,7 +274,9 @@ Windows 버전은 수동으로 업데이트합니다. 포팅 변경을 유지한
 
 ## 개발자 검증
 
-Windows CI는 Python 3.10과 3.14에서 코어 검사를 실행하고 Chrome 전체 검사를 세 묶음으로 나눕니다.
+`main` 푸시와 PR의 CI는 Windows에서만 실행합니다. 코드 변경 시 11개 작업을 실행하며,
+Python 3.10과 3.14에서 코어를 검사하고 Chrome 전체 검사를 세 묶음으로 나눕니다.
+릴리스 워크플로는 배포할 커밋에서 Linux와 macOS도 검사합니다.
 PowerShell 설치 검사는 `-NoUpdateShell`로 사용자 PATH를 보존합니다.
 `desktop`에서 `npm run smoke`를 실행하면 임시 프로필과 별도 `FREEHAND_HOME`으로 화면이 그려지는지 확인한 뒤 시험 서버를 종료합니다.
 다른 빌드를 직접 비교할 때도 빌드마다 별도의 `FREEHAND_HOME`을 지정하세요. 같은 서비스 등록 파일이나 세션을 공유하면 안 됩니다.

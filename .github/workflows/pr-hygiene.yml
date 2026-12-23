@@ -15,7 +15,7 @@ jobs:
   remind:
     name: PR hygiene reminders
     if: github.event.pull_request.user.login != 'dependabot[bot]'
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     timeout-minutes: 5
     permissions:
       contents: read
@@ -25,7 +25,8 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
       - name: Post or update hygiene reminders
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 .github/scripts/pr_hygiene.py
+        run: python -I -X utf8 .github/scripts/pr_hygiene.py

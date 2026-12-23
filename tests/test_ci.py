@@ -47,6 +47,27 @@ def test_docs_only_changes_skip_heavy_checks_but_mixed_changes_do_not(event):
     assert route([], event_name=event)
 
 
+@pytest.mark.parametrize('event,ref,workflow,windows_only', [
+    ('push', 'refs/heads/main', 'CI', 'true'),
+    ('pull_request', 'refs/pull/42/merge', 'CI', 'true'),
+    ('push', 'refs/tags/v1.0', 'Release', 'false'),
+    ('workflow_dispatch', 'refs/heads/main', 'Desktop release (explicit)', 'false'),
+    ('push', 'refs/heads/main', 'Another release caller', 'false'),
+    ('workflow_call', 'refs/heads/main', 'CI', 'false'),
+])
+def test_only_routine_ci_selects_windows_runners(tmp_path, event, ref, workflow, windows_only):
+    event_file = tmp_path / 'event.json'
+    event_file.write_text('{}')
+    output = tmp_path / 'outputs'
+    env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF=ref, GITHUB_WORKFLOW=workflow,
+               GITHUB_EVENT_PATH=str(event_file), GITHUB_OUTPUT=str(output))
+    subprocess.run([sys.executable, str(ROOT / '.github/scripts/ci.py'), 'scope'], env=env, check=True, timeout=10)
+    # A missing diff must still run every check on the selected platforms.
+    assert dict(line.split('=', 1) for line in output.read_text().splitlines()) == {
+        'full': 'true', 'windows_only': windows_only,
+    }
+
+
 @pytest.mark.parametrize('event,ref,workflow', [
     ('push', 'refs/tags/v1.0', 'Release'),
     ('push', 'refs/tags/v1.0', 'CI'),
