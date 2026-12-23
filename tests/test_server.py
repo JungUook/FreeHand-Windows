@@ -694,6 +694,8 @@ def test_a_session_is_exported_and_deleted_and_files_are_found_for_a_mention(pro
     headers, text = project.raw(f"/api/sessions/{sid}/export?format=md")
     assert headers["Content-Type"].startswith("text/markdown") and b"Hello." in text
 
+    # Export is safe at idle, but moving the session to trash requires the last checkpoint to finish.
+    assert project.hub.controller(sid)._last_snap.wait(5)
     assert project.request(f"/api/sessions/{sid}/delete", {}) == (200, {"ok": True})
     assert project.request("/api/state")[1]["sessions"] == [] and project.request(f"/api/sessions/{sid}")[0] == 404
     assert (session.sessions_dir().parent / "trash" / sid / "transcript.json").is_file()   # moved, not erased
