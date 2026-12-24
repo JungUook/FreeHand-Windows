@@ -961,22 +961,39 @@ def test_a_session_is_listed_from_its_first_message_and_projects_keep_the_order_
 
 
 def test_a_new_session_is_listed_at_once_even_while_its_first_snapshot_is_slow(tmp_path, client, monkeypatch):
-    import time as _time
-    from freehand import snapshots
-    real = snapshots.Snapshots.checkpoint
-    monkeypatch.setattr(snapshots.Snapshots, "checkpoint", lambda self, label: (_time.sleep(1.5), real(self, label))[1])
-    srv = FakeResponses([[say("ok")]])
+    # Text replies can finish before the checkpoint. Hold both until the sidebar has read the active turn.
+    started, release = threading.Event(), threading.Event()
+
+    def slow_checkpoint(label):
+        started.set()
+        release.wait(15)
+        return checkpoint(label)
+
+    def respond(_body):
+        release.wait(15)
+        return [say("ok")]
+
+    srv = FakeResponses([respond])
     try:
         session.save_setting("api_base", srv.url)
         session.set_trust(tmp_path, True)
         sid = client.request("/api/sessions", {"cwd": str(tmp_path)})[1]["id"]
+        controller = client.hub.controllers[sid]
+        checkpoint = controller.snaps.checkpoint
+        monkeypatch.setattr(controller.snaps, "checkpoint", slow_checkpoint)
+        before = time.time()
         client.request(f"/api/sessions/{sid}/message", {"text": "a big folder"})
+        assert started.wait(10)
         projects = client.request("/api/state")[1]["projects"]
         assert projects[0]["path"] == str(tmp_path.resolve()) and [s["id"] for s in projects[0]["sessions"]] == [sid]
-        since = client.request(f"/api/sessions/{sid}")[1]["state"]["since"]
-        assert since and abs(since - __import__("time").time()) < 10          # a page opened now times the whole turn
+        state = client.request(f"/api/sessions/{sid}")[1]["state"]
+        assert state["busy"] and before <= state["since"] <= time.time()
+        assert not controller._last_snap.is_set()
+        release.set()
         wait_until(lambda: not client.request(f"/api/sessions/{sid}")[1]["state"]["busy"], what="the turn")
+        assert controller._last_snap.wait(10)
     finally:
+        release.set()
         srv.close()
 
 
