@@ -24,6 +24,7 @@ import os
 import queue
 import re
 import secrets
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1277,19 +1278,39 @@ class Handler(BaseHTTPRequestHandler):
                 if inbox.put in c.listeners:
                     c.listeners.remove(inbox.put)
 
+    def reject_post(self, payload: dict[str, Any], status: int) -> None:
+        # A rejected body must never become the next request on this connection.
+        self.close_connection = True
+        self.json(payload, status)
+        if os.name != "nt":
+            return
+        # Windows can reset the connection and lose the reply if the body arrives during close.
+        # Send EOF first, then discard a bounded amount without parsing it or waiting for a promised length.
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+            deadline = time.monotonic() + .2
+            remaining = 64 * 1024
+            while remaining and (timeout := deadline - time.monotonic()) > 0:
+                self.connection.settimeout(timeout)
+                chunk = self.rfile.read1(remaining)
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            pass
+
     def do_POST(self) -> None:
         self.hub.active = time.time()
         if not self.allowed(changing=True):
-            # the body is not read: the connection cannot carry another request, which would start inside it
-            self.close_connection = True
-            self.json({"error": "This request did not come from Freehand's own page.", "code": "forbidden"}, 403)
+            self.reject_post({"error": "This request did not come from Freehand's own page.", "code": "forbidden"}, 403)
             return
         try:
             self.json(self.post([p for p in urllib.parse.urlsplit(self.path).path.split("/") if p], self.body()))
         except ApiError as exc:
-            if exc.status in (400, 413):              # perhaps refused before the body was read: as above
-                self.close_connection = True
-            self.json(exc.payload, exc.status)
+            if exc.status in (400, 413):              # perhaps refused before the body was read
+                self.reject_post(exc.payload, exc.status)
+            else:
+                self.json(exc.payload, exc.status)
         except workbench.WorkbenchError as exc:
             self.json({"error": str(exc), "code": exc.code}, exc.status)
         except (ControlError, session.SettingsError) as exc:

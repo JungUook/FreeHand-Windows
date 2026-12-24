@@ -1307,6 +1307,33 @@ def test_a_refused_post_closes_its_connection_so_the_next_request_is_not_read_fr
     assert resp.status == 200 and json.loads(resp.read())["pid"]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows closes sockets with unread data differently")
+def test_windows_delivers_a_refusal_even_when_the_post_body_arrives_after_the_reply(client, monkeypatch):
+    import http.client
+    sent = threading.Event()
+    reply = server.Handler.reply
+
+    def notify(self, *args, **kwargs):
+        reply(self, *args, **kwargs)
+        sent.set()
+
+    monkeypatch.setattr(server.Handler, "reply", notify)
+    conn = http.client.HTTPConnection("127.0.0.1", client.httpd.server_address[1], timeout=5)
+    try:
+        conn.putrequest("POST", "/api/sessions")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", "2")
+        conn.endheaders()
+        assert sent.wait(3)                         # no body is needed to refuse a request without a token
+        conn.send(b"{}")
+        resp = conn.getresponse()
+        assert resp.status == 403 and resp.getheader("Connection") == "close"
+        assert json.loads(resp.read())["code"] == "forbidden"
+        assert not client.hub.controllers
+    finally:
+        conn.close()
+
+
 def test_the_persons_own_command_is_stopped_by_an_interrupt(tmp_path):
     from freehand import server as srv_mod
     hub = srv_mod.Hub(tmp_path)
