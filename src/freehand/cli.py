@@ -948,6 +948,80 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sound(args: argparse.Namespace) -> int:
+    """Use Codex Sound directly, outside any chat. Only the completed WAV path goes to stdout on generation."""
+    from freehand.sound import Sound, SoundError
+
+    def line(value: object) -> str:
+        return "".join(c if c.isprintable() else " " for c in str(value))
+
+    if args.provider or args.api_base or args.api_key_env:
+        print("Sound uses the ChatGPT sign-in in Codex. Omit provider and API options.", file=sys.stderr)
+        return 2
+    lookup = args.check or args.voices is not None
+    if lookup and any(v is not None for v in (args.prompt, args.kind, args.seconds, args.voice)):
+        print("Use --check or --voices separately from generation options.", file=sys.stderr)
+        return 2
+    if not lookup:
+        if not args.prompt:
+            print("Give a sound prompt or use `freehand sound --help`.", file=sys.stderr)
+            return 2
+        if args.kind == "speech" and not (args.voice or "").strip():
+            print("Speech requires --voice ID. Find an ID with `freehand sound --voices`.", file=sys.stderr)
+            return 2
+        if args.kind != "speech" and args.voice is not None:
+            print("Use --voice only with --kind speech.", file=sys.stderr)
+            return 2
+
+    service = Sound()
+    try:
+        if args.check:
+            result = service.request({"action": "check"})
+            if not result.get("available"):
+                raise SoundError("Codex Sound is unavailable.")
+            print("Codex Sound is available." if result.get("speech") else "Codex Sound is available without speech.")
+            return 0
+        if args.voices is not None:
+            query = args.voices.casefold()
+            for voice in service.request({"action": "voices"})["voices"]:
+                text = line(f"{voice['id']}  {voice['description']}")
+                if query in text.casefold():
+                    print(text)
+            return 0
+
+        prompt = sys.stdin.read(2001) if args.prompt == "-" else args.prompt
+        if not prompt.strip() or len(prompt) > 2000:
+            print("Give a non-empty sound prompt of at most 2000 characters.", file=sys.stderr)
+            return 2
+        data = {"action": "start", "kind": args.kind or "effect", "prompt": prompt.strip(),
+                "seconds": args.seconds if args.seconds is not None else 5}
+        if args.voice:
+            data["voice"] = args.voice
+        status = service.request(data)
+        if status["state"] == "running" and sys.stderr.isatty():
+            print("Generating audio. Press Ctrl+C to stop waiting.", file=sys.stderr)
+        while status["state"] == "running":
+            time.sleep(0.5)
+            status = service.request({"action": "status"})
+        if status["state"] != "done" or not status.get("id"):
+            raise SoundError(status.get("message") or "Sound did not return a WAV file.")
+        print(service.path(status["id"]))
+        return 0
+    except KeyboardInterrupt:
+        if lookup:
+            print("Interrupted.", file=sys.stderr)
+        else:
+            with contextlib.suppress(SoundError):
+                service.request({"action": "stop"})
+            print("Stopped waiting. A submitted task may still finish in Sound.", file=sys.stderr)
+        return 130
+    except SoundError as exc:
+        print(line(exc), file=sys.stderr)
+        return 1
+    finally:
+        service.close()
+
+
 def cmd_acp(args: argparse.Namespace) -> int:
     from freehand import acp
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
@@ -1334,6 +1408,19 @@ def main(argv: list[str] | None = None) -> int:
                    help="refresh models.json context windows and pricing from the model catalog (models.dev)")
     p.add_argument("--catalog-url", help="override the catalog JSON URL for --sync")
     p.set_defaults(func=cmd_models)
+    p = sub.add_parser("sound", help="generate a WAV with Codex Sound on Windows", allow_abbrev=False,
+                       description="Generate audio with the ChatGPT sign-in in Codex on Windows. "
+                                   "Generation uses your plan and prints the saved WAV path.",
+                       epilog='Example: freehand sound --seconds 1 "a soft button click"')
+    lookup = p.add_mutually_exclusive_group()
+    lookup.add_argument("--check", action="store_true", help="check availability without generating audio")
+    lookup.add_argument("--voices", nargs="?", const="", metavar="FILTER", help="list or search speech voices")
+    p.add_argument("--kind", choices=("effect", "ambience", "music", "speech"),
+                   help="audio type (default: effect; music is instrumental)")
+    p.add_argument("--seconds", type=float, help="target length in seconds (0.1 to 180 in steps of 0.1, default: 5)")
+    p.add_argument("--voice", metavar="ID", help="required for speech; choose an ID from --voices")
+    p.add_argument("prompt", nargs="?", help="description or words to speak; use - to read from stdin")
+    p.set_defaults(func=cmd_sound)
     p = sub.add_parser("sessions", help="list, export or delete sessions")
     p.add_argument("action", nargs="?", choices=["list", "export", "rm"], default="list")
     p.add_argument("id", nargs="?", help="session ID (a unique prefix is enough)")

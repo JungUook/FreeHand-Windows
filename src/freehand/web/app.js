@@ -19,6 +19,7 @@ const ICONS = {
   phone: "M8.5 3h7A1.5 1.5 0 0 1 17 4.5v15a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 7 19.5v-15A1.5 1.5 0 0 1 8.5 3z"
     + "M11 18h2",
   monitor: "M4 5h16v11H4zM9 20h6M12 16v4",
+  waveform: "M3 10v4M7.5 6v12M12 3v18M16.5 8v8M21 10v4",
   sun: "M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM12 2.5v2M12 19.5v2M4.6 4.6L6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2"
     + "M4.6 19.4L6 18M18 6l1.4-1.4",
   moon: "M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z",
@@ -2729,7 +2730,7 @@ function commandPalette() {
           ...(matches("New conversation Start without a project") ? [{ label: "New conversation",
             detail: "Start without a project", run: () => newConversation() }] : []),
           ...(window.freehandWorkbench?.actions() || []).filter((a) => matches(a.label + " " + a.detail)),
-          ...COMMANDS.filter(([name, desc]) => matches(name + " " + desc)).map(([name, detail]) => ({
+          ...pageCommands().filter(([name, desc]) => matches(name + " " + desc)).map(([name, detail]) => ({
             label: name, detail, hint: name === "/new" ? `${MOD}N` : "", run: () => runCommand(name),
           })),
         ]],
@@ -3154,6 +3155,7 @@ async function loadOverview(cwd, current = () => true, refreshSidebar = true) {
   }
   view.overview = data;
   $("window-control").hidden = !data.window_control;
+  $("sound-launch").hidden = !data.sound_supported;
   if ((view.next?.model || view.next?.session_speed) && view.next.models_scope !== data.models_scope) {
     delete view.next.model;                          // a draft's model belongs to the connection it was picked on
     delete view.next.session_speed;
@@ -3973,11 +3975,16 @@ addEventListener("storage", (event) => {               // typed in another tab: 
 });
 // a reload or a closed window within the wait would lose the last words typed
 addEventListener("pagehide", saveDrafts);
+// Keep an explicit Sound request out of session drafts, sent history and all message routes, including Queue.
+function soundCommand(text) {
+  return view.overview?.sound_supported && /^\/sound(?:\s|$)/i.test(text.trimStart());
+}
 function keepDraft() {
   window.freehandSuggestions?.draftChanged();
   const key = draftKey(), had = hasDraft(key);
-  if ((drafts[key] || "") !== input.value) draftsTouched.add(key);
-  if (input.value) drafts[key] = input.value; else delete drafts[key];
+  const text = soundCommand(input.value) ? "" : input.value;
+  if ((drafts[key] || "") !== text) draftsTouched.add(key);
+  if (text) drafts[key] = text; else delete drafts[key];
   if (view.images.length || pendingAttachments().some((r) => r.image)) draftImages[key] = view.images;
   else delete draftImages[key];
   if (view.files.length || pendingAttachments().some((r) => !r.image)) draftFiles[key] = view.files;
@@ -4774,6 +4781,11 @@ async function send(mode = "steer") {
   }
   const text = input.value.trim();
   if (!text && !view.images.length && !view.files.length) return;
+  if (soundCommand(text)) {
+    hidePopup();
+    openSound(text.slice("/sound".length).trim(), input.value);
+    return;
+  }
   if (text) rememberSent(text);
   backlog.at = -1;
   notice("");
@@ -4946,13 +4958,25 @@ const COMMANDS = [
   ["/help", "keys and commands", () => help()],
 ];
 
+const openSound = guard(async (prompt = "", source = "") => {
+  const sound = await import("/sound.js");
+  if (dialog.open) return;
+  if (source && input.value === source) { setInput(""); grow(); }
+  await sound.openSound(prompt);
+});
+function pageCommands() {
+  return view.overview?.sound_supported
+    ? [...COMMANDS, ["/sound", "generate sound effects, ambience, music or speech", openSound]]
+    : COMMANDS;
+}
+
 // "ran", "unknown" (said so, the text stays in the input), or "message": a command that is a message (the server
 // puts in its text), or a path such as /usr/local/bin, sent as it is.
 function runCommand(text) {
   const name = text.split(/\s/)[0];
-  const found = COMMANDS.find((c) => c[0] === name);
+  const found = pageCommands().find((c) => c[0] === name);
   if (found) {
-    if (name === "/fast") found[2](text.slice(name.length).trim());
+    if (name === "/fast" || name === "/sound") found[2](text.slice(name.length).trim());
     else found[2]();
     return "ran";
   }
@@ -5000,11 +5024,16 @@ async function suggest() {
   const before = input.value.slice(0, input.selectionStart);
   if (/^\/[\w-]*$/.test(before)) {
     const word = before.toLowerCase();
-    const items = [...COMMANDS.filter((c) => c[0].startsWith(word)).map(([key, detail, run]) => ({ key, detail, run })),
+    const items = [...pageCommands().filter((c) => c[0].startsWith(word))
+                     .map(([key, detail, run]) => ({ key, detail, run })),
                    ...view.commands.filter((c) => `/${c.name}`.startsWith(word))
                      .map((c) => ({ key: `/${c.name}`, detail: c.description, message: true }))];
     showPopup(items, (item) => {
       hidePopup();
+      if (item.key === "/sound" && view.overview?.sound_supported) {
+        openSound(input.value.slice(input.selectionStart).trim(), input.value);
+        return;
+      }
       if (item.message) {                             // a command that is a message: written out, for its words
         const rest = input.value.slice(input.selectionStart).replace(/^\s+/, "");
         setInput(`${item.key} ${rest}`, item.key.length + 1);
@@ -5058,7 +5087,7 @@ function help() {
                   [`${MOD},`, "settings"], [`${MOD}/`, "this list"], ["F2", "rename this session"],
                   ...(desktop ? [[`${MOD}F`, "find in this conversation"]] : []),
                   ["@", "mention a file"], ["!command", "run in your own shell and share it"],
-                  ["!!command", "run without sharing"], ...COMMANDS.map(([k, d]) => [k, d]),
+                  ["!!command", "run without sharing"], ...pageCommands().map(([k, d]) => [k, d]),
                   ...view.commands.map((c) => [`/${c.name}`, `${c.description} (sent to the model)`])];
     for (const [key, detail] of rows) {
       const row = el("button");
@@ -6198,6 +6227,7 @@ function putBack(id) {
 // "Try again": the conversation back to before the person's message *n*, and *text* sent in its place with the
 // message's images. Not sent, the words and images go to the input.
 const tryAgain = guard(async (n, text) => {
+  if (soundCommand(text)) return openSound(text.trimStart().slice("/sound".length).trim());
   if (view.state && atWork(view.state)) { toast("this waits until the model is done"); return; }
   const id = view.session, load = sessionLoad;
   const current = () => view.session === id && sessionLoad === load;
@@ -6781,6 +6811,8 @@ function connect(which) {
 $("menu").append(icon("menu"));
 $("more").append(icon("moreVertical"));
 $("attach").append(icon("plus"));
+$("sound-launch").append(icon("waveform"));
+$("sound-launch").addEventListener("click", () => openSound());
 $("new").prepend(icon("plus"));
 $("add-project").append(icon("plus"));
 $("new-conversation").append(icon("plus"));

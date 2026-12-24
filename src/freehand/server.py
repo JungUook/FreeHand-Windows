@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from freehand import (__version__, attachments, connections, export, jobs, mcp, modelicons, office_preview, safepath,
-                      session, ui, usercommands, window_control, workbench)
+                      session, sound, ui, usercommands, window_control, workbench)
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, filelock, providers
@@ -345,6 +345,7 @@ class Hub:
         self.active = time.time()                    # the last request: a background server ends once idle
         self.workbench = workbench.Workbench(self)
         self.window_control = window_control.WindowControl()
+        self.sound = sound.Sound()
         self.html_previews = HTMLPreviews()
         self.on_shutdown: Any = None                 # a background server: how /api/shutdown stops it
 
@@ -378,7 +379,7 @@ class Hub:
     def busy(self) -> bool:
         with self.lock:
             # An idle conversation can still be saving its checkpoint. Don't restart or quit under that writer.
-            return self.window_control.busy() or any(
+            return self.sound.busy() or self.window_control.busy() or any(
                 c.busy or (c._last_snap is not None and not c._last_snap.is_set()) for c in self.controllers.values())
 
     def idle_for(self) -> float:
@@ -591,6 +592,7 @@ class Hub:
         fresh = session.new_config(cwd or self.cwd, interactive=True)
         return {"version": __version__, "message_modes": ["steer", "queue"],
                 "window_control": window_control.SUPPORTED,
+                "sound_supported": sound.SUPPORTED,
                 "cwd": current, "no_project": no_project,
                 "home": str(Path.home()), "sessions": rows,
                 "image_input_max": attachments.INPUT_MAX, "image_max_bytes": attachments.budget(fresh),
@@ -1015,6 +1017,7 @@ class Handler(BaseHTTPRequestHandler):
                 "Content-Security-Policy": "default-src 'self'; img-src 'self' data: blob: "
                                            # site icons of web links in replies (md.js `webIcon`)
                                            "https://www.google.com https://*.gstatic.com; "
+                                           "media-src 'self' blob:; "
                                            "frame-src 'self' blob: http://localhost:* http://127.0.0.1:*; "
                                            "frame-ancestors 'none'"})
             return
@@ -1060,6 +1063,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(413, "PDF is too large.")
             self.reply(200, body, "application/pdf", {"Content-Disposition": "inline",
                        "Content-Security-Policy": "sandbox; frame-ancestors 'self'"})
+        elif len(parts) == 3 and parts[:2] == ["api", "sound"] and parts[2].endswith(".wav"):
+            try:
+                body = hub.sound.wav(parts[2][:-4])
+            except sound.SoundError as exc:
+                raise ApiError(404, str(exc)) from None
+            self.reply(200, body, "audio/wav", {"Content-Security-Policy": "sandbox; default-src 'none'"})
         elif parts == ["api", "ping"]:              # desktop heartbeat and build replacement safety
             self.json({"build": hub.build, "version": __version__,
                        "busy": hub.busy() or hub.workbench.terminals_running(), "pid": os.getpid()})
@@ -1301,6 +1310,11 @@ class Handler(BaseHTTPRequestHandler):
                 return office_preview.preview(base64.b64decode(encoded, validate=True), suffix)
             except (ValueError, binascii.Error):
                 raise ApiError(415, "This document has no readable preview.") from None
+        if parts == ["api", "sound"]:
+            try:
+                return hub.sound.request(data)
+            except sound.SoundError as exc:
+                raise ApiError(400, str(exc), "sound") from None
         if len(parts) == 3 and parts[:2] == ["api", "window-control"]:
             try:
                 return hub.window_control.post(parts[2], data)
@@ -1480,6 +1494,7 @@ def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
             controller.suggestions.cancel()
         hub.workbench.close()
         hub.window_control.close()
+        hub.sound.close()
         hub.html_previews.close()
         close()
 

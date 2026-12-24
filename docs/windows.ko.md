@@ -90,6 +90,34 @@ ChatGPT 로그인에서는 Standard와 Fast 모두 `default`가 반환될 수 �
 모델 선택창과 `/fast status`에서 최근 Fast 요청값과 응답값을 확인할 수 있습니다. 대화 로그의 `model_call`에는
 요청값이 `requested_service_tier`에, 서버가 알려 준 값이 `service_tier`에 기록됩니다.
 
+## Codex Sound로 오디오 만들기
+
+Windows에서 입력창 옆의 파형 버튼을 누르거나 `/sound`를 입력하세요. **연결 확인**은 오디오를 생성하지 않습니다.
+이 기능에는 ChatGPT로 로그인한 최신 Codex와 Sound 플러그인 사용 권한이 필요합니다.
+[OpenAI 안내](https://help.openai.com/en/articles/20001764-generating-sound-in-chatgpt-and-codex)에 따르면
+Sound는 유료 ChatGPT 플랜에서 제공되며 사용량 제한이 있습니다. 공개 API를 지원하지 않아 FreeHand는
+[Codex 앱 서버](https://learn.chatgpt.com/docs/app-server)를 통해 Sound 플러그인을 호출합니다.
+
+효과음, 환경음, 기악곡은 원하는 소리를 설명하세요. 합성 음성은 **목소리 목록 보기**에서 목소리를 선택하고
+읽을 대사를 입력하세요. 길이는 0.1초부터 180초까지 0.1초 단위로 지정합니다. 노래, 목소리 복제, 기존 녹음 편집은 지원하지 않습니다.
+
+PowerShell에서도 사용할 수 있습니다. 앞의 두 명령은 조회만 하고 세 번째 명령은 실제 생성을 요청합니다.
+
+```powershell
+freehand sound --check
+freehand sound --voices Korean
+freehand sound --kind effect --seconds 1 "나무 단추를 한 번 누르는 작은 소리"
+```
+
+음성은 `--kind speech --voice ID`와 대사를 지정합니다. 프롬프트 자리에 `-`를 넣으면 표준 입력을 읽습니다.
+생성 요청에는 Sound에 입력한 내용과 설정만 전달되며, 현재 대화나 첨부 파일은 포함하지 않습니다.
+입력과 결과가 비공개 Sound 기록에 저장될 수 있습니다. **대기 중지**나 Ctrl+C는 로컬 대기를 끝냅니다.
+이미 접수된 요청은 서버에서 완료될 수 있습니다.
+
+결과는 `FREEHAND_HOME`(기본값 `~/.freehand`) 아래 `sounds/<id>/clip.wav`에 남습니다.
+함께 받은 이어 만들기용 `clip.dat`도 같은 폴더에 보관합니다. 창에서는 최근 20건을 미리 듣거나 WAV로 저장할 수 있습니다.
+명령줄은 생성된 WAV 경로를 출력합니다.
+
 ## 작업 관리자와 세션 통신
 
 대화 오른쪽 위 체크리스트 아이콘 또는 `/tasks`로 작업 관리자를 엽니다. 다음 명령은 터미널에서도 사용할 수 있습니다.
