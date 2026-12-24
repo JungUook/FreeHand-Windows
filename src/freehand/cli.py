@@ -774,6 +774,39 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     return 0
 
 
+def _trace_diagnostics(directory: Path) -> int:
+    from freehand.runtime import calltrace, providers, rejections
+    reader = None
+    found = recorded = False
+    for outcome in calltrace.records(directory):
+        recorded |= outcome.get("kind") == "request"
+        if outcome.get("kind") != "response":
+            continue
+        n = outcome.get("n")
+        diag = rejections.clean(outcome.get("diagnostic"))
+        if not diag and not outcome.get("ok"):
+            code = outcome.get("code")
+            rejection = providers.policy_code(code, outcome.get("error"))
+            if rejection:
+                diag = {"category": "invalid_prompt" if rejection == "invalid_prompt" else "policy", "code": code}
+                try:
+                    # Only pre-diagnostic traces need the original request. Missing blobs are not fatal.
+                    reader = reader or calltrace.Reader(directory)
+                    diag.update(rejections.historical(reader.body(n), reader.requests[n]["key"]))
+                except (KeyError, IndexError, TypeError, ValueError):
+                    pass
+        if diag:
+            safe = rejections.clean({**diag, "request": n})
+            print(rejections.message(safe), rejections.details(safe))
+            found = True
+    if not recorded and not found:
+        print("No call trace available for this session.", file=sys.stderr)
+        return 1
+    if not found:
+        print("No prompt rejections recorded.")
+    return 0
+
+
 def cmd_trace(args: argparse.Namespace) -> int:
     """What every model call of a session was sent and got back, from its log/trace (see runtime/calltrace.py)."""
     import json
@@ -788,6 +821,11 @@ def cmd_trace(args: argparse.Namespace) -> int:
         print(f"No single session matches {args.id!r} (see `freehand sessions`)." if args.id
               else "No session here yet (pass a session ID).", file=sys.stderr)
         return 1
+    if args.diagnostics:
+        if args.request is not None or args.output or args.verify:
+            print("Use --diagnostics on its own. It never prints the raw request.", file=sys.stderr)
+            return 2
+        return _trace_diagnostics(calltrace.trace_dir(d))
     r = calltrace.Reader(calltrace.trace_dir(d))
     if not r.requests:
         print(f"{d.name} has no call trace: sessions record one from this version of Freehand on.", file=sys.stderr)
@@ -1432,6 +1470,7 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_sessions)
     p = sub.add_parser("trace", help="what each model call of a session was sent and got back")
     p.add_argument("id", nargs="?", help="session ID (a unique prefix; default: the latest session here)")
+    p.add_argument("--diagnostics", action="store_true", help="show prompt rejections without prompts or tool contents")
     p.add_argument("--request", type=int, help="print request N exactly as it was sent (JSON)")
     p.add_argument("--verify", action="store_true", help="rebuild every request and check it against its hash")
     p.add_argument("-o", "--output", help="--request: write to this file instead of stdout")

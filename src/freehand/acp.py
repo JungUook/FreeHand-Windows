@@ -139,6 +139,8 @@ class Conversation:
                 self.tool = None
             elif kind == "turn_end":
                 self.status = event["status"]
+                if (event.get("diagnostic") or {}).get("category") == "policy":
+                    self.status = "stopped_refusal"
                 # only a session another process took first ends in an error with the message handed back
                 self.not_sent = self.status == "error" and bool(event.get("not_sent"))
                 if self.status not in ("replied", "interrupted", "error"):

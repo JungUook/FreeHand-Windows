@@ -42,7 +42,7 @@ from rich.text import Text
 
 from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, session,
                       cycles, style, tui, usercommands)
-from freehand.runtime import auth, providers, shellenv
+from freehand.runtime import auth, providers, rejections, shellenv
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.terminal_theme import TerminalTheme
@@ -1250,6 +1250,8 @@ class Renderer:
             self.interrupted()
         elif k == "turn_end" and entry.get("status") not in (None, "replied", "done"):
             self.close_turn(Text(f"{entry['status']}: {entry.get('summary') or ''}".rstrip(": "), style="err"))
+            if detail := rejections.details(entry.get("diagnostic") or {}):
+                self.notice(detail, "dim")
         elif k == "bash" and entry.get("stopped") and not entry.get("result") and "_truncated" not in entry["args"]:
             self.tool_start("bash", entry["args"])          # stopped with Esc: "Ran … · stopped", as it read live
             self.tool_end("bash", entry["args"], STOPPED)
@@ -1656,7 +1658,8 @@ class Interactive:
         """The conversation so far, drawn as it looked live: each turn closed by its receipt ("Worked for …", as
         long as it took from your message to its last step), or by how it ended. The last REPLAY_STEPS steps, unless
         *every* (ctrl+o draws them all)."""
-        entries = [e for e in export.timeline(self.dir) if e["kind"] not in ("step", "shared", "refusal")]
+        entries = [e for e in export.timeline(self.dir) if e["kind"] not in ("step", "shared")
+                   and (e["kind"] != "refusal" or e.get("diagnostic"))]
         r = self.renderer
         self.hidden_steps = 0 if every else max(len(entries) - REPLAY_STEPS, 0)
         if self.hidden_steps:
@@ -1676,6 +1679,9 @@ class Interactive:
             if e["kind"] == "user" and not e.get("queued"):
                 close()
                 started = e.get("ts")
+            if e["kind"] == "refusal":
+                e = {**e, "kind": "turn_end", "status": "stopped_refusal",
+                     "summary": rejections.message(e["diagnostic"])}
             r.replay(e)
             last = e.get("ts") or (e.get("result") or {}).get("ts") or last
         r.end_group()
@@ -2154,6 +2160,8 @@ class Interactive:
                                           "fresh session, /model can switch to a model with a larger window.", style="err"))
         elif status not in ("replied", "done"):
             self.renderer.close_turn(Text(f"{status}: {summary}", style="err"))
+            if detail := rejections.details(self.agent.diagnostic):
+                self.renderer.notice(detail, "dim")
         else:
             self.renderer.close_turn(Text.assemble(("✓ ", "ok"), (f"Worked for {tui.duration(elapsed)}", "dim")))
             if not self.cycle and not getattr(self, "titling", False) and session.auto_titles():
@@ -3554,7 +3562,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     renderer.close_line()
     meta = agent.meta
     if json_out is not None:
-        renderer.emit({"type": "result", "status": status, "summary": summary,
+        renderer.emit({"type": "result", "status": status, "summary": summary, **agent.receipt(),
                        "session": str(session_dir), "model": agent.cfg.get("model"),
                        "usage": {k: meta.get(k) for k in ("model_calls", "tool_calls", "input_tokens", "cached_tokens",
                                                           "cache_write_tokens", "output_tokens", "cost_usd")}})
@@ -3562,4 +3570,6 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     renderer.gap("done")
     # one line, which the terminal wraps if it must: rich broke it before "session", leaving a " ·" at the end
     console.print(Text(f"{status_text(agent)} · {status} · session {session_dir}", style="dim"), soft_wrap=True)
+    if detail := rejections.details(agent.diagnostic):
+        console.print(Text(detail, style="dim"), soft_wrap=True)
     return rc, str(summary or "")

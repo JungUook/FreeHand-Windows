@@ -121,9 +121,11 @@ def history(d: Path, page: Page | None = None) -> list[dict[str, Any]]:
                 out[-1]["cut"] = True                    # what the model was writing when it was stopped
             out.append({"type": "interrupt", "at": e.get("ts")})
         elif k == "refusal":
-            out.append({"type": "turn_end", "status": "stopped_refusal", "summary": ""})
+            out.append({"type": "turn_end", "status": "stopped_refusal", "summary": "",
+                        **({"diagnostic": e["diagnostic"]} if e.get("diagnostic") else {})})
         elif k == "turn_end":
-            out.append({"type": "turn_end", "status": e["status"], "summary": e["summary"], "at": e.get("ts")})
+            out.append({"type": "turn_end", "status": e["status"], "summary": e["summary"], "at": e.get("ts"),
+                        **({"diagnostic": e["diagnostic"]} if e.get("diagnostic") else {})})
         elif k == "changes":
             out.append({"type": "changes", "files": e["files"], "commit": e.get("commit"), "to": e.get("to")})
         elif k in ("bash", "apply_patch", "view_image") or k.startswith(("clock.", "freehand_agents.")):
@@ -891,7 +893,7 @@ class Controller:
             return interrupted()
         elapsed_s = round(time.time() - t0, 1)
         self.emit({"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
-                   "elapsed_s": elapsed_s})
+                   "elapsed_s": elapsed_s, **self.agent.receipt()})
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                       "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
         if status in ("replied", "done") and not self.cycle and not self.titling and session.auto_titles():

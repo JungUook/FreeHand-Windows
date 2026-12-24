@@ -109,6 +109,53 @@ def request_tier(cfg: dict[str, Any], plan: bool) -> str | None:
     return "priority" if plan and tier == "fast" else tier
 
 
+_POLICY_CODES = {
+    "content_policy_violation", "policy_violation", "safety_violation", "moderation_blocked", "content_filter",
+    "content_filtered", "responsibleaipolicyviolation",
+}
+_POLICY_MESSAGE = re.compile(
+    r"\b(?:prompt|request|input|content|message)\b.{0,90}\b(?:flagged|blocked|rejected|filtered|violat\w*)\b"
+    r".{0,100}\b(?:usage polic(?:y|ies)|content polic(?:y|ies)|safety (?:system|polic(?:y|ies)|filters?)|"
+    r"content filter(?:ing|s)?)\b", re.I | re.S)
+
+
+def policy_code(code: str | None, body: str | dict[str, Any] | None) -> str | None:
+    """Terminal prompt rejection. Some gateways preserve only the message, others wrap the service's error.
+    Inspect error fields only. A prompt or output quoted elsewhere in a response is not a refusal."""
+    invalid = False
+    pending = [(code, 0), (body, 0)]
+    while pending:
+        value, depth = pending.pop()
+        if depth > 8 or not value:
+            continue
+        if isinstance(value, dict):
+            for key in ("code", "type", "error", "innererror", "detail", "message", "error_description"):
+                if key in value:
+                    pending.append((value[key], depth + 1))
+            if isinstance(value.get("response"), dict):
+                pending.append((value["response"].get("error"), depth + 1))
+        elif isinstance(value, list):
+            pending.extend((v, depth + 1) for v in value[:10])
+        elif isinstance(value, str):
+            text = value.strip()
+            if text.startswith(("{", "[", '"')):
+                try:
+                    pending.append((json.loads(text), depth + 1))
+                    continue
+                except (ValueError, RecursionError):
+                    pass
+            if text.lower() in _POLICY_CODES or _POLICY_MESSAGE.search(text[:4096]):
+                return "content_policy_violation"
+            if text.lower() == "invalid_prompt" or re.match(r"invalid prompt(?:[.:]|$)", text, re.I):
+                invalid = True
+    return "invalid_prompt" if invalid else None
+
+
+def policy_blocked(code: str | None, body: str | dict[str, Any] | None) -> bool:
+    """A bare invalid_prompt is terminal but does not establish that a safety policy was involved."""
+    return policy_code(code, body) == "content_policy_violation"
+
+
 class StreamFailure(Exception):
     """The stream reported a failure (`response.failed` or an `error` event) after the HTTP 200."""
 
@@ -171,9 +218,67 @@ class _ResponseItems:
 
     def finish(self, event: dict[str, Any]) -> dict[str, Any]:
         final = dict(event.get("response") or {})
+        _check_error(final)
         if self.items:
             final["output"] = [self.items[key] for key in sorted(self.items, key=lambda k: k[0])]
         return final
+
+
+def _check_error(data: dict[str, Any], event: str | None = None) -> None:
+    """Catch bare error packets before EOF can be mistaken for a lost connection. Never inspect output deltas."""
+    kind = data.get("type")
+    if (event in ("error", "response.failed") or kind in ("error", "response.failed")
+            or data.get("error") or data.get("status") == "failed"):
+        raise _failure(data)
+    if ("code" in data or kind in ("invalid_request_error", "invalid_prompt") or
+            isinstance(kind, str) and kind in _POLICY_CODES or not kind and "message" in data):
+        if policy_code(None, data):
+            raise _failure(data)
+    # Never continue a filtered partial response or execute a tool collected before the filter fired.
+    details = data.get("incomplete_details")
+    if isinstance(details, dict) and (code := policy_code(details.get("reason"), None)):
+        raise StreamFailure(code, json.dumps({"error": {"code": code}}))
+
+
+def _refusal_event(kind: str, data: dict[str, Any]) -> bool:
+    # A typed refusal is conclusive even if the connection drops before response.completed.
+    if kind in ("response.refusal.delta", "response.refusal.done"):
+        return True
+    if kind in ("response.content_part.added", "response.content_part.done"):
+        part = data.get("part")
+        return isinstance(part, dict) and part.get("type") == "refusal"
+    if kind in ("response.output_item.added", "response.output_item.done"):
+        item = data.get("item")
+        return isinstance(item, dict) and item.get("type") == "message" and any(
+            isinstance(p, dict) and p.get("type") == "refusal" for p in item.get("content") or [])
+    return False
+
+
+def _failure(data: dict[str, Any]) -> StreamFailure:
+    # A Responses failure can nest its error in response.error; keep the error, not the partial output.
+    response = data.get("response")
+    if isinstance(response, dict) and response.get("error"):
+        data = {"error": response["error"]}
+    elif "output" in data or "choices" in data:
+        data = {k: v for k, v in data.items() if k not in ("output", "choices")}
+    err = data.get("error")
+    code = data.get("code")
+    if isinstance(err, dict):
+        code = code or err.get("code") or err.get("type")
+    return StreamFailure(code if isinstance(code, str) else policy_code(None, data), json.dumps(data))
+
+
+def _sse_packet(event: str | None, data: str) -> dict[str, Any] | None:
+    """Some compatibility endpoints send error events as plain text instead of JSON."""
+    try:
+        packet = json.loads(data)
+    except json.JSONDecodeError:
+        packet = data
+    if isinstance(packet, dict):
+        return packet
+    if event in ("error", "response.failed") and (code := policy_code(None, packet)):
+        raise StreamFailure(code, data)
+    return None
 
 
 def read_stream(lines: Any, listener: Callable[[str, dict[str, Any]], Any] | None = None) -> dict[str, Any]:
@@ -184,22 +289,19 @@ def read_stream(lines: Any, listener: Callable[[str, dict[str, Any]], Any] | Non
     for event, data in iter_sse(lines):
         if data.strip() == "[DONE]":
             break
-        try:
-            d = json.loads(data)
-        except json.JSONDecodeError:
+        d = _sse_packet(event, data)
+        if d is None:
             continue
         kind = d.get("type") or event or ""
         if listener:
             listener(kind, d)
+        _check_error(d, event)
+        if _refusal_event(kind, d):
+            return {"status": "completed", "output": [], "refusal": {"type": "refusal"}}
         if kind == "response.output_item.done" and isinstance(d.get("item"), dict):
             items.add(d)
         elif kind in ("response.completed", "response.incomplete"):
             return items.finish(d)
-        elif kind == "response.failed":
-            err = (d.get("response") or {}).get("error") or {}
-            raise StreamFailure(err.get("code"), json.dumps({"error": err}))
-        elif kind == "error":
-            raise StreamFailure(d.get("code") or (d.get("error") or {}).get("code"), data)
     raise StreamInterrupted("the stream ended before response.completed")
 
 
@@ -210,10 +312,10 @@ def check_json_reply(data: Any, complete: Callable[[dict[str, Any]], bool]) -> d
     partial reply kept in the transcript."""
     if not isinstance(data, dict):
         raise StreamInterrupted(f"the API returned {type(data).__name__} instead of a response object")
-    if data.get("error"):
-        err = data["error"] if isinstance(data["error"], dict) else {"message": str(data["error"])}
-        raise StreamFailure(err.get("code") or err.get("type"), json.dumps({"error": err}))
+    _check_error(data)
     if not complete(data):
+        if policy_code(None, data):
+            raise _failure(data)
         raise StreamInterrupted("the API returned an unfinished response: " + json.dumps(data)[:500])
     return data
 
@@ -476,7 +578,7 @@ class Responses:
             try:
                 return self.send_ws(agent, url, headers, body)
             except ws.HandshakeError as exc:
-                if exc.status in (401, 429) or exc.status >= 500:
+                if exc.status in (401, 429) or exc.status >= 500 or policy_code(None, exc.body):
                     raise HTTPStatusError(exc.status, exc.body, _retry_after(exc.headers)) from None
                 agent.fallback_http(f"WebSocket mode refused (HTTP {exc.status}).")
             except (ws.Closed, OSError, TimeoutError) as exc:
@@ -571,6 +673,8 @@ class Responses:
                             if state["pending"]:
                                 state["accepted"].append(state["pending"].pop(0))
                     elif kind == "response.steer.failed":
+                        if policy_code(None, d):
+                            raise _failure(d)
                         with lock:
                             if state["pending"]:
                                 state["pending"].pop(0)
@@ -588,6 +692,9 @@ class Responses:
                                     send_steer(text)
                             items, streaming = _ResponseItems(), True
                         agent._on_stream(kind, d)
+                        _check_error(d)
+                        if _refusal_event(kind, d):
+                            return {"status": "completed", "output": [], "refusal": {"type": "refusal"}}
                         if kind == "response.output_item.done" and isinstance(d.get("item"), dict):
                             items.add(d)
                         elif kind in ("response.completed", "response.incomplete"):
@@ -597,11 +704,6 @@ class Responses:
                                 agent.account(last)               # an earlier response of the chain
                             last, streaming = final, False
                             ended = True
-                        elif kind == "response.failed":
-                            err = (d.get("response") or {}).get("error") or {}
-                            raise StreamFailure(err.get("code"), json.dumps({"error": err}))
-                        elif kind == "error":
-                            raise StreamFailure(d.get("code") or (d.get("error") or {}).get("code"), json.dumps(d))
                     if not streaming and (ended or kind.startswith("response.steer.")):
                         with lock:
                             calls = any(it.get("type") == "function_call" for it in last.get("output") or [])
@@ -1165,7 +1267,8 @@ class Chat:
         try:
             out = _post(agent, url, headers, body, lambda resp: self.read_stream(resp, agent))
         except HTTPStatusError as exc:
-            if exc.status == 400 and "stream_options" in exc.body and body.get("stream_options"):
+            if (exc.status == 400 and "stream_options" in exc.body and body.get("stream_options")
+                    and not policy_code(None, exc.body)):
                 agent._no_stream_options = True
                 body = self.body(agent)
                 agent.sending(body, "messages")
@@ -1173,6 +1276,7 @@ class Chat:
             else:
                 raise
         if isinstance(out, dict) and "output" in out and "usage" in out:   # assembled by read_stream
+            _check_error(out)
             return out
         # A service that ignored "stream" answers with one JSON response, which must be a finished one.
         return self.from_json(check_json_reply(out, lambda d: bool(d.get("choices")) and isinstance(
@@ -1218,17 +1322,14 @@ class Chat:
         done = False
         started_reasoning = False
         refused = False
-        for _event, data in iter_sse(lines):
+        for event, data in iter_sse(lines):
             if data.strip() == "[DONE]":
                 done = True
                 break
-            try:
-                chunk = json.loads(data)
-            except json.JSONDecodeError:
+            chunk = _sse_packet(event, data)
+            if chunk is None:
                 continue
-            if chunk.get("error"):
-                err = chunk["error"] if isinstance(chunk["error"], dict) else {"message": str(chunk["error"])}
-                raise StreamFailure(err.get("code") or err.get("type"), json.dumps({"error": err}))
+            _check_error(chunk, event)
             model = chunk.get("model") or model
             if chunk.get("usage"):
                 usage = chunk["usage"]
@@ -1263,6 +1364,9 @@ class Chat:
                             else:
                                 slot[k] = v
                 finish = choice.get("finish_reason") or finish
+            if refused or finish == "content_filter":
+                return {"output": {}, "usage": self.usage(usage), "model": model, "status": "completed",
+                        "refusal": {"type": "refusal"}}
         if not done and finish is None:
             raise StreamInterrupted("the stream ended before its final chunk")
         if started_reasoning:

@@ -16,6 +16,7 @@ from typing import Any, Iterator
 
 from freehand import __version__, session
 from freehand.history_pages import Page
+from freehand.runtime import providers, rejections
 from freehand.runtime.agent import image_mime
 
 MAX_OUTPUT_LINES = 400
@@ -200,10 +201,18 @@ def _timeline(d: Path, page: Page | None = None) -> Iterator[dict[str, Any]]:
         elif kind == "rewind":
             yield {"kind": "rewind", "users": ev.get("users")}
         elif kind == "refusal":
-            yield {"kind": "refusal", "details": ev.get("details")}
-        elif kind == "turn_end":
-            yield {"kind": "turn_end", "status": ev.get("status"), "summary": ev.get("summary", ""),
-                   "ts": ev.get("ts")}
+            data = rejections.clean(ev.get("diagnostic"))
+            yield {"kind": "refusal", "details": ev.get("details"), **({"diagnostic": data} if data else {})}
+        elif kind == "turn_end" or (kind == "finish" and ev.get("status") == "error"):
+            summary = ev.get("summary", "")
+            data = rejections.clean(ev.get("diagnostic"))
+            # Earlier versions put a stream rejection in a generic read error. Headless workers used "finish".
+            if not data and ev.get("status") == "error" and providers.policy_blocked(None, summary):
+                data = {"category": "policy"}
+            if kind == "turn_end" or data:
+                yield {"kind": "turn_end", "status": ev.get("status"), "ts": ev.get("ts"),
+                       "summary": rejections.message(data) if data else summary,
+                       **({"diagnostic": data} if data else {})}
         elif kind == "model_call":
             yield {"kind": "step", **{k: ev.get(k) for k in ("model", "input_tokens", "cached_tokens", "output_tokens")}}
     if pending:

@@ -143,6 +143,13 @@ def _lines(path: Path) -> Iterator[dict[str, Any]]:
                 continue
 
 
+def records(directory: Path) -> Iterator[dict[str, Any]]:
+    """Stream request metadata and outcomes without loading the (potentially very large) blob store."""
+    for record in _lines(directory / "requests.jsonl"):
+        if isinstance(record, dict):
+            yield record
+
+
 class Reader:
     """Rebuilds what a run's model calls sent and received, and what its context edits did, from its trace dir."""
 
@@ -154,7 +161,7 @@ class Reader:
         self.edits: list[dict[str, Any]] = []
         self.notes: list[dict[str, Any]] = []             # e.g. reasoning summaries
         last: list[str] = []
-        for rec in _lines(d / "requests.jsonl"):
+        for rec in records(d):
             if rec.get("kind") == "request":
                 rec["list"] = last = last[:rec["keep"]] + rec["add"]
                 self.requests[rec["n"]] = rec

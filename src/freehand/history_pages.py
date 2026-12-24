@@ -15,7 +15,7 @@ PAGE_TURNS = 32
 PAGE_BYTES = 512 * 1024
 TAIL_ROWS = 420
 VISIBLE = {"user", "assistant", "tool_call", "tool_result", "reasoning", "transcript_edit", "interrupt",
-           "changes", "compaction", "compaction_failed", "refusal", "turn_end"}
+           "changes", "compaction", "compaction_failed", "refusal", "turn_end", "finish"}
 
 
 class StalePage(ValueError):
@@ -93,6 +93,8 @@ class HistoryIndex:
                 # Rewound images still occupy their original slots on disk.
                 continue
             if not isinstance(kind, str) or kind not in VISIBLE:
+                continue
+            if kind == "finish" and event.get("status") != "error":
                 continue
             image = self.images
             if kind == "user":

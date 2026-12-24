@@ -622,6 +622,14 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
                   gap: 10px; align-items: center; flex-wrap: wrap; }
 .receipt.ok::before { content: "✓"; color: var(--ok); margin-right: -4px; }
 .receipt.err { color: var(--red); white-space: pre-wrap; }
+.receipt.prompt-rejection { display: grid; gap: 5px; padding: 4px 0 4px 14px; border-left: 3px solid var(--amber);
+  color: var(--soft); line-height: 1.55; white-space: normal; overflow-wrap: anywhere; }
+.prompt-rejection strong { color: var(--ink); font-size: 14px; }
+.prompt-rejection summary { cursor: pointer; color: var(--violet); font-weight: 500; width: fit-content; }
+.prompt-rejection dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 4px 14px;
+  max-width: 430px; padding: 10px 12px; border-radius: 8px; margin: 6px 0; background: var(--codebg); }
+.prompt-rejection dt { color: var(--muted); }
+.prompt-rejection dd { margin: 0; font-variant-numeric: tabular-nums; }
 .note.warn { color: var(--amber); white-space: pre-wrap; }
 .note .link { border: 0; background: none; padding: 0; font: inherit; color: var(--muted); cursor: pointer;
               text-decoration: underline; text-underline-offset: 2px; }

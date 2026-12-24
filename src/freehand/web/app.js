@@ -924,6 +924,7 @@ function liveLabel() {
 
 function addTool(name, args) {
   const box = step("tool", "running");
+  box._toolName = name;
   const run = box.parentNode;
   if (!run.classList.contains("cmds")) {
     run.classList.add("cmds");
@@ -1210,6 +1211,89 @@ const ENDINGS = {
   stopped_task_limit: "Stopped at the configured task limit.",
   stopped_max_cost: "Stopped at this session's cost limit.",
 };
+
+// Look back only within the current turn and the loaded page. Never jump to a similar tool in another turn.
+function previousTool(name) {
+  for (let node = (view.replayRoot || log).lastElementChild; node; node = node.previousElementSibling) {
+    if (node.matches(".you, .receipt, .page-start, .older-history")) break;
+    if (!node.matches(".turn, .work")) continue;
+    const steps = node.querySelectorAll('.step[data-kind="tool"]');
+    const last = steps[steps.length - 1];
+    if (last) return last._toolName?.split(".")[0] === name ? last : null;
+  }
+}
+
+// This receipt is also used on replay. Only render the bounded fields, never raw errors, prompts or commands.
+function promptRejection(d) {
+  if (!["policy", "invalid_prompt"].includes(d?.category)) return null;
+  const t = (en, ko) => navigator.language.startsWith("ko") ? ko : en;
+  const text = d.category === "policy"
+    ? t("The service blocked this request for a possible policy violation.",
+        "서비스가 정책 위반 가능성을 감지해 요청을 차단했습니다.")
+    : t("The service rejected this prompt as invalid.", "서비스가 유효하지 않은 요청으로 판단해 거부했습니다.");
+  const box = el("div", "receipt err prompt-rejection");
+  box.append(el("strong", "", text));
+  if (d.category === "policy") {
+    box.append(el("span", "", t("This flag alone does not identify the cause or establish an account restriction.",
+                                "이 표시만으로는 차단 원인이나 계정 제재 여부를 알 수 없습니다.")));
+  }
+  const details = el("details");
+  const fields = el("dl");
+  const row = (label, value) => fields.append(el("dt", "", label), el("dd", "", value));
+  const count = (n) => Number.isSafeInteger(n) && n >= 0;
+  if (count(d.request)) row(t("Request", "요청 번호"), "#" + d.request);
+  if (["turn", "compaction"].includes(d.stage)) {
+    row(t("Stage", "단계"), d.stage === "turn" ? t("Conversation", "대화") : t("History summary", "대화 요약"));
+  }
+  if (["invalid_prompt", "content_policy_violation"].includes(d.code)) row(t("Error code", "오류 코드"), d.code);
+  if (d.transport === "stream") row(t("Response", "응답"), t("Stream error", "스트림 오류"));
+  if (d.transport === "http" && count(d.status) && d.status >= 400 && d.status < 600) {
+    row(t("Response", "응답"), "HTTP " + d.status);
+  }
+  const model = /^(?:gpt-\d+(?:\.\d+)?(?:-(?:astra|sol|terra|luna|codex|mini|nano|pro))?|o[134](?:-mini)?)$/;
+  if (typeof d.model === "string" && d.model.length <= 48 && model.test(d.model)) row(t("Model", "모델"), d.model);
+  if (isMode(d.mode) || LEVELS.includes(d.mode) || ["disabled", "minimal"].includes(d.mode)) {
+    row(t("Mode", "모드"), effortName(d.mode));
+  }
+  if (typeof d.fast === "boolean") row(t("Fast requested", "Fast 요청"), d.fast ? t("Yes", "예") : t("No", "아니요"));
+  if (count(d.items)) row(t("Input items", "입력 항목 수"), d.items);
+  if (count(d.images)) row(t("Images", "이미지 수"), d.images);
+  const tools = ["bash", "clock", "freehand_agents", "freehand_mail"];
+  if (Array.isArray(d.tools)) {
+    const names = tools.filter((name) => d.tools.includes(name));
+    if (names.length) row(t("Available tools", "사용 가능 도구"), names.join(", "));
+  }
+  if (tools.includes(d.last_tool)) {
+    const exit = Number.isSafeInteger(d.exit_code) ? t(" · exit ", " · 종료 코드 ") + d.exit_code : "";
+    row(t("Previous tool", "직전 도구"), d.last_tool + exit);
+    const target = previousTool(d.last_tool);
+    if (target) {
+      const jump = el("button", "link", t("Show previous tool", "직전 도구 보기"));
+      jump.type = "button";
+      jump.onclick = () => {
+        if (!log.contains(target)) return;
+        view.stuck = false;
+        for (let n = target.parentElement; n && n !== log; n = n.parentElement) {
+          if (n.matches("details")) n.open = true;
+        }
+        target.querySelector("summary").focus({ preventScroll: true });
+        target.scrollIntoView({ block: "center" });
+        syncLatest();
+      };
+      fields.lastChild.append(" · ", jump);
+    }
+  }
+  if (fields.childElementCount) {
+    box.append(el("span", "", t("No automatic retry. Review the request before sending a new message.",
+                                "자동으로 다시 보내지 않습니다. 요청을 확인한 뒤 새 메시지를 보내세요.")));
+    details.append(el("summary", "", t("Request details", "요청 진단")), fields);
+    box.append(details);
+  } else {
+    box.append(el("span", "", t("Request details are unavailable for this entry.",
+                                "이 기록에는 요청 진단 정보가 없습니다.")));
+  }
+  return { box, text };
+}
 
 function filesChip(ev) {
   const added = ev.files.reduce((n, f) => n + (f.added || 0), 0);
@@ -2008,11 +2092,14 @@ function showEvent(ev) {
       if (ev.state) setState(ev.state);
       break;
     }
-    case "finish":
+    case "finish": {
       closeBlocks();
       endGroup();
-      if (ev.summary.trim()) add(sayNode(ev.summary, "say finish"));
+      const rejected = promptRejection(ev.diagnostic);
+      if (rejected) add(rejected.box);
+      else if (ev.summary.trim()) add(sayNode(ev.summary, "say finish"));
       break;
+    }
     case "changes":
       closeBlocks();
       endGroup();
@@ -2091,8 +2178,10 @@ function showEvent(ev) {
       if (!view.replaying) syncOutbox();
       settle(foldTurn);
       view.workDescription = "";
-      const text = good ? "" : ev.summary || ENDINGS[ev.status] || "The turn failed.";
-      if (text) {
+      const rejected = !good && promptRejection(ev.diagnostic);
+      const text = good ? "" : rejected?.text || ev.summary || ENDINGS[ev.status] || "The turn failed.";
+      if (rejected) add(rejected.box);
+      else if (text) {
         const stopped = ["interrupted", "stopped_task_limit"].includes(ev.status);
         const receipt = add(withLinks(el("div", "receipt " + (stopped ? "" : "err")), text));
         if (ev.status === "error" && view.asked) {

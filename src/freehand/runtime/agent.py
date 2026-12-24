@@ -50,7 +50,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import providers as _providers
     from . import compaction as _compaction
     from . import progress as _progress
-    from . import collaboration, plan_modes
+    from . import collaboration, plan_modes, rejections
     from . import shellenv as _shellenv
     from . import calltrace as _trace
     from . import imagefiles as _images
@@ -61,7 +61,7 @@ except ImportError:                    # run as a script (container mode): its o
     import providers as _providers  # noqa: E402
     import compaction as _compaction  # noqa: E402
     import progress as _progress  # noqa: E402
-    import collaboration, plan_modes  # noqa: E402
+    import collaboration, plan_modes, rejections  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import calltrace as _trace  # noqa: E402
     import imagefiles as _images  # noqa: E402
@@ -566,14 +566,17 @@ def truncate_middle(text: str, limit: int, full_path: str | None) -> str:
 class ModelError(Exception):
     """An API call that failed for good. *status* 0: no answer at all (the connection, not the service)."""
 
-    def __init__(self, status: int, body: str):
+    def __init__(self, status: int, body: str, code: str | None = None):
         super().__init__(f"HTTP {status}: {body[:2000]}" if status else body[:2000])
         self.status = status
         self.body = body
-        self.code = _auth.error_code(body)
+        self.code = code or _auth.error_code(body)
+        self.rejection = _providers.policy_code(self.code, body)
         self.retried_s = 0.0
 
     def rejects_transcript_edit(self) -> bool:
+        if self.rejection:
+            return False
         if self.status == 400:
             return True
         if self.status == 422:
@@ -756,6 +759,9 @@ class Agent:
         self._inbox_lock = threading.Lock()
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
+        self._sending: tuple[dict[str, Any], str] | None = None
+        self._last_tool: dict[str, Any] = {}
+        self.diagnostic: dict[str, Any] = {}
         self._requested_tier: str | None = None
         self._summary = ""                              # the reasoning summary part being streamed
         self._compacting = False
@@ -919,6 +925,9 @@ class Agent:
         self.observe("stream", event=kind, data=data)
 
     def journal(self, kind: str, **fields: Any) -> None:
+        if kind in ("tool_call", "tool_result"):
+            self._last_tool = {"last_tool": str(fields.get("tool") or "").split(".")[0],
+                               "exit_code": fields.get("exit_code")}
         rec = {"ts": round(now(), 3), "turn": self.meta["turn"], "kind": kind, **fields}
         with open(self.log_dir / "journal.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -1013,22 +1022,34 @@ class Agent:
         return added
 
     # ---- classifier refusals ------------------------------------------------------------------------------------- #
+    @staticmethod
+    def refusal_details(resp: dict[str, Any]) -> Any:
+        details = resp.get("refusal")
+        if details is not None:
+            return details
+        incomplete = resp.get("incomplete_details")
+        if (resp.get("stop_reason") == "refusal"
+                or isinstance(incomplete, dict) and incomplete.get("reason") == "content_filter"):
+            return {"type": "refusal"}
+        output = resp.get("output")
+        if isinstance(output, list):
+            for item in output:
+                if isinstance(item, dict) and item.get("type") == "message" and any(
+                        isinstance(p, dict) and p.get("type") == "refusal" for p in item.get("content") or []):
+                    return {"type": "refusal"}
+        return None
+
     def handle_refusal(self, resp: dict[str, Any]) -> str | None:
         """A response that a safety classifier stopped ends the turn: none of it is
         kept in the transcript or run, and the request is not retried or sent to another model. Returns what the
         person is told, or None when the response is not a refusal."""
-        details = resp.get("refusal")
-        output = resp.get("output")
-        if details is None and isinstance(output, list):
-            for item in output:
-                if item.get("type") == "message" and any(
-                        part.get("type") == "refusal" for part in item.get("content") or []):
-                    details = {"type": "refusal"}
-                    break
+        details = self.refusal_details(resp)
         if details is None:
             return None
+        if not self.diagnostic:
+            self._record_rejection()
         category = details.get("category") if isinstance(details, dict) else None
-        self.journal("refusal", details=details, discarded_blocks=len(resp.get("output") or []))
+        self.journal("refusal", details=details, discarded_blocks=len(resp.get("output") or []), **self.receipt())
         self.trace.note(self._req, "refusal", category=category, discarded_blocks=len(resp.get("output") or []))
         self.log(f"classifier refusal [{category or 'unknown'}] on {self.cfg['model']}: stopped")
         return ("the model's safety classifier declined this turn" + (f" ({category})" if category else "")
@@ -1205,6 +1226,23 @@ class Agent:
         self.log(f"{message} {detail}")
         self.observe("transport_fallback", message=message, detail=detail[:2000])
 
+    def _record_rejection(self, exc: ModelError | None = None) -> None:
+        request = self._summary_request or self
+        category = "invalid_prompt" if exc and exc.rejection == "invalid_prompt" else "policy"
+        data = {"category": category, "request": self._req, "mode": request.cfg.get("reasoning_effort"),
+                "stage": "compaction" if self._compacting else "turn", **self._last_tool}
+        if exc:
+            data["code"] = exc.code if exc.code == "invalid_prompt" else exc.rejection
+            data["transport"] = "stream" if exc.status == 200 else "http"
+            if exc.status >= 400:
+                data["status"] = exc.status
+        if self._sending:
+            data.update(rejections.describe(*self._sending))
+        self.diagnostic = rejections.clean(data)
+
+    def receipt(self) -> dict[str, Any]:
+        return {"diagnostic": self.diagnostic} if self.diagnostic else {}
+
     def _send_once(self, token: str | None, kind: str) -> dict[str, Any]:
         t1 = now()
         self._req, self._summary = None, ""
@@ -1228,7 +1266,18 @@ class Agent:
             self.plan_turn.kind = kind
         try:
             out = self.provider.send(request, token, kind)
+            if self.refusal_details(out) is not None:
+                self._record_rejection()
         except BaseException as exc:
+            if isinstance(exc, (StreamFailure, _providers.HTTPStatusError)):
+                error = ModelError(getattr(exc, "status", 200), exc.body, getattr(exc, "code", None))
+                if error.rejection:
+                    # Stop before HTTP retries, credential refresh or any attempt to repair the transcript.
+                    self._record_rejection(error)
+                    self._outcome(False, latency_s=round(now() - t1, 3), error_type=type(exc).__name__,
+                                  status=getattr(exc, "status", None), code=self.diagnostic["code"],
+                                  error=rejections.message(self.diagnostic), **self.receipt())
+                    raise error from None
             self._outcome(False, latency_s=round(now() - t1, 3), error_type=type(exc).__name__,
                           status=getattr(exc, "status", None), code=getattr(exc, "code", None),
                           error=str(getattr(exc, "body", None) or exc))
@@ -1248,6 +1297,8 @@ class Agent:
             if isinstance(exc, plan_modes.Unavailable):
                 raise ModeUnavailable(str(exc)) from None
             raise
+        finally:
+            self._sending = None
         out["_latency_s"] = now() - t1
         if not self._compacting and self.provider.name == _providers.RESPONSES:
             previous = self.meta.get("last_speed")
@@ -1268,7 +1319,7 @@ class Agent:
             if previous != self.meta.get("last_speed"):
                 self.observe("speed_report", last_speed=self.meta.get("last_speed"))
         self._outcome(True, latency_s=round(out["_latency_s"], 3), status=out.get("status"),
-                      output=out.get("output"), usage=out.get("usage"),
+                      output=out.get("output"), usage=out.get("usage"), **self.receipt(),
                       **{k: out[k] for k in ("incomplete_details", "refusal", "stop_reason") if out.get(k)})
         for summary in self._pending_summaries:
             self.journal("reasoning", text=summary)
@@ -1329,6 +1380,9 @@ class Agent:
     def failure_text(self, exc: ModelError) -> str:
         """A failed model call in words the person can act on: who answered, what it means, the service's own
         message, and what to do; the raw body stays in the call trace."""
+        if exc.rejection:
+            return rejections.message(self.diagnostic or {
+                "category": "invalid_prompt" if exc.rejection == "invalid_prompt" else "policy"})
         if isinstance(exc, ModeUnavailable):
             return exc.body
         from urllib.parse import urlparse
@@ -1476,6 +1530,7 @@ class Agent:
         tier = body.get("service_tier") if self.provider.name == _providers.RESPONSES else None
         self._requested_tier = tier if tier in _providers.RESPONSE_TIERS else None
         self._req = self.trace.request(body, key, self.meta["turn"], cache_points)
+        self._sending = body, key
 
     def _outcome(self, ok: bool, **fields: Any) -> None:
         if self._req is not None:
@@ -1615,12 +1670,12 @@ class Agent:
                 resp = self.call_model()
                 self.account(resp)
                 self.meta["last_context_tokens"], self.context_est = last_context, context_est
+                if self.refusal_details(resp) is not None:
+                    if not self.diagnostic:
+                        self._record_rejection()
+                    raise ValueError(rejections.message(self.diagnostic))
                 _, calls, reply = self.provider.digest(resp, False)
-                if (resp.get("status") != "completed" or calls or not reply.strip()
-                        or resp.get("refusal") or resp.get("stop_reason") == "refusal"
-                        or any(p.get("type") == "refusal" for item in resp.get("output") or []
-                               if isinstance(item, dict) for p in item.get("content") or []
-                               if isinstance(p, dict))):
+                if resp.get("status") != "completed" or calls or not reply.strip():
                     raise ValueError("the summary was empty, incomplete, refused, or contained tool calls")
                 parts.append(("## Current Task (Early Messages)\n" if split else "") + reply.strip())
             summary = "\n\n".join(parts)
@@ -1628,6 +1683,8 @@ class Agent:
             raise
         except (ModelError, _auth.NeedLogin, ValueError, OSError) as exc:
             # Keep the error out of model context; the person's original history remains authoritative.
+            if isinstance(exc, ModelError) and exc.rejection and not self.diagnostic:
+                self._record_rejection(exc)
             error = self.failure_text(exc) if isinstance(exc, ModelError) else str(exc)
             self.compaction_event("compaction_failed", error=error)
             return False
@@ -1867,7 +1924,7 @@ class Agent:
         self.meta["status"] = status
         self.meta["finish_summary"] = summary
         (self.log_dir / "result.md").write_text(f"# {status}\n\n{summary}\n", encoding="utf-8")
-        self.journal("finish", status=status, summary=summary[:2000])
+        self.journal("finish", status=status, summary=summary[:2000], **self.receipt())
         self.save_transcript()
         self.save_meta()
         cost = f"${self.meta['cost_usd']:.2f}" if self.meta.get("cost_known", True) else "cost unknown"
@@ -1948,7 +2005,7 @@ class Agent:
             self.meta["status"] = "idle" if status in ("replied", "done") else status
             self.meta["finish_summary"] = None if status in ("replied", "done") else summary
             if status == "error":
-                self.journal("turn_end", status=status, summary=summary)
+                self.journal("turn_end", status=status, summary=summary, **self.receipt())
             self.save_meta()
             return status, summary
 
@@ -1969,6 +2026,7 @@ class Agent:
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
         self.plan_turn = plan_modes.Turn()
+        self.diagnostic, self._last_tool = {}, {}
         try:
             if collaboration.supervising(self.cfg) and not self.session_team:
                 return "error", "Supervisor mode needs an interactive FreeHand session."
@@ -2020,6 +2078,8 @@ class Agent:
                 before = self.items, self.edited_pending
                 if self.compact_context():
                     rollback = before
+                elif self.diagnostic:
+                    return "error", rejections.message(self.diagnostic)
             if reason := self._budget_stop():
                 return "stopped_max_cost", reason
             if progress is not None:
@@ -2033,6 +2093,10 @@ class Agent:
             try:
                 resp = self.call_model()
             except ModelError as exc:
+                if exc.rejection:
+                    if not self.diagnostic:
+                        self._record_rejection(exc)
+                    return "error", self.failure_text(exc)
                 # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
                 if isinstance(exc, ModeUnavailable):
                     if self.run_budget and self.run_budget.reason:
@@ -2047,6 +2111,8 @@ class Agent:
                     if rollback is None and self.compact_context(force=True):
                         rollback = before
                         continue
+                    if self.diagnostic:
+                        return "error", rejections.message(self.diagnostic)
                     window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
                     return "context_full", (f"the context no longer fits the model's window{window} tokens "
                                             f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
