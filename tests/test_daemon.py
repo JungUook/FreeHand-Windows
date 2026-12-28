@@ -6,6 +6,7 @@ import json
 import os
 import time
 import urllib.error
+from unittest.mock import Mock
 
 import pytest
 
@@ -66,7 +67,8 @@ def test_an_idle_background_server_ends_and_says_so(tmp_path, monkeypatch):
     daemon.ensure(tmp_path)
     state = daemon.read_state()
     end = time.time() + 10
-    while time.time() < end and daemon.read_state() is not None:
+    # Opening the file repeatedly while waiting for its removal can itself prevent a Windows rename.
+    while time.time() < end and daemon.state_path().exists():
         time.sleep(0.2)
     assert daemon.read_state() is None and daemon.ping(state) is None
     assert json.loads(json.dumps(state))["pid"]
@@ -192,3 +194,44 @@ def test_service_falls_back_when_parent_job_prevents_breakaway(tmp_path, monkeyp
     daemon._launch(["freehand"], tmp_path, None)
     flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
     assert calls == [flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, flags]
+
+
+def test_windows_startup_waits_for_readable_state_without_launching_twice(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemon, 'WINDOWS', True)
+    monkeypatch.setenv('FREEHAND_WEB_BUILD', 'new')
+    state = {'url': 'http://127.0.0.1/', 'build': 'new'}
+    read = Mock(side_effect=[None, PermissionError(13, 'in use'), state])
+    launch = Mock()
+    monkeypatch.setattr(daemon, 'read_state', read)
+    monkeypatch.setattr(daemon, '_launch', launch)
+    monkeypatch.setattr(daemon, 'ping', lambda state: {'build': 'new'})
+    assert daemon.ensure(tmp_path)['url'] == state['url']
+    launch.assert_called_once()
+
+
+def test_access_denied_on_initial_state_check_never_launches_a_second_server(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemon, 'WINDOWS', True)
+    monkeypatch.setattr(daemon, 'read_state', Mock(side_effect=PermissionError(13, 'in use')))
+    launch = Mock()
+    monkeypatch.setattr(daemon, '_launch', launch)
+    with pytest.raises(PermissionError):
+        daemon.ensure(tmp_path)
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize('windows', [False, True])
+def test_persistent_startup_denial_is_reported_not_treated_as_missing(tmp_path, monkeypatch, windows):
+    monkeypatch.setattr(daemon, 'WINDOWS', windows)
+    monkeypatch.setenv('FREEHAND_WEB_BUILD', 'new')
+    monkeypatch.setattr(daemon, 'START_TIMEOUT_S', 0.25)
+    clock = Mock()
+    clock.monotonic.side_effect = [0, 0, 0, 0.2, 0.2]
+    monkeypatch.setattr(daemon, 'time', clock)
+    read = Mock(side_effect=[None, PermissionError(13, 'in use'), PermissionError(13, 'in use')])
+    monkeypatch.setattr(daemon, 'read_state', read)
+    launch = Mock()
+    monkeypatch.setattr(daemon, '_launch', launch)
+    with pytest.raises(PermissionError):
+        daemon.ensure(tmp_path)
+    assert read.call_count == (3 if windows else 2)
+    launch.assert_called_once()

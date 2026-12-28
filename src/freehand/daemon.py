@@ -27,6 +27,7 @@ from freehand.runtime import auth, filelock, pylaunch
 # a server with nothing running and no page open this long ends (FREEHAND_WEB_IDLE_S: for tests)
 IDLE_S = float(os.environ.get("FREEHAND_WEB_IDLE_S") or 600)
 START_TIMEOUT_S = 45.0
+WINDOWS = os.name == "nt"
 
 
 def state_path() -> Path:
@@ -175,7 +176,15 @@ def _ensure(cwd: Path) -> dict[str, Any]:
         _launch(command, cwd, log)
     end = time.monotonic() + START_TIMEOUT_S
     while time.monotonic() < end:
-        state = read_state()
+        try:
+            state = read_state()
+        except PermissionError:
+            # On Windows a retiring server can still hold the state file. Only wait after launch:
+            # an inaccessible file before launch must never be taken as permission to start another server.
+            if not WINDOWS or time.monotonic() + 0.1 >= end:
+                raise
+            time.sleep(0.1)
+            continue
         if state and state.get("build") == build and ping(state) is not None:
             return {"url": state["url"], "version": __version__, "reused": False, "stale": False}
         time.sleep(0.1)

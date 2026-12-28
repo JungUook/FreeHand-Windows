@@ -92,6 +92,41 @@ def test_terminal_stream_error_codes_are_not_retried(runner, code):
     assert len(sends) == 1 and waits == []
 
 
+@pytest.mark.parametrize("code", ["invalid_prompt", "content_policy_violation"])
+def test_policy_rejection_cannot_be_resumed_from_another_client_or_after_restart(runner, code):
+    mod, agent, waits, events, sends, script = runner
+    script([mod.ModelError(503, "service error"), mod.StreamFailure(code, json.dumps({"code": code}))])
+    assert agent.submit("hello")[0] == "error"
+    first = agent.meta["turn"]
+    assert agent.can_resume(first)
+    other = mod.Agent(agent.h)
+    other.start()
+    edited = mod.Agent(agent.h)
+    edited.start()
+    edited.call_model = lambda: pytest.fail("stale retry after transcript edit")
+    assert other.can_resume(first)
+    assert agent.submit(mod.Resume(first))[0] == "error"
+    rejected = agent.meta["turn"]
+    assert not agent.can_resume(rejected)
+    # This time the failed call added no message, but its terminal status must still invalidate stale retries.
+    with pytest.raises(ValueError, match="no longer current"):
+        other.submit(mod.Resume(first))
+    # A manual edit stops sync() from reloading metadata. It must not make a stale retry current again.
+    with (agent.h / "transcript.json").open("ab") as transcript:
+        transcript.write(b"\n")
+    with pytest.raises(ValueError, match="no longer current"):
+        edited.submit(mod.Resume(first))
+    reopened = mod.Agent(agent.h)
+    reopened.start()
+    assert not reopened.can_resume(rejected)
+    with pytest.raises(ValueError, match="no longer current"):
+        reopened.submit(mod.Resume(rejected))
+    assert len(sends) == 2 and waits == []
+    script([mod.ModelError(503, "service error")])
+    assert agent.submit("a different task")[0] == "error"
+    assert agent.can_resume(agent.meta["turn"]) and not agent.diagnostic
+
+
 @pytest.mark.parametrize("error", [ConnectionError("offline"), urllib.error.URLError(socket.gaierror("DNS"))])
 def test_remote_network_waits_past_stream_limit_and_eventually_recovers(runner, error):
     mod, agent, waits, events, sends, script = runner
@@ -191,6 +226,7 @@ def test_websocket_exhaustion_switches_transport_once(runner):
 def test_clock_rejection_stops_persistent_without_retries_or_downgrade(runner, transport):
     mod, agent, waits, events, sends, script = runner
     agent.cfg.update(auth="api_key", api_base=mod._auth.RESOURCE, model="gpt-6.3-astra", reasoning_effort="persistent")
+    agent.credentials = lambda force_refresh=False: (None, "api_key")
     agent.edited_pending = True
     agent.items.append({"type": "reasoning", "encrypted_content": "opaque"})
     original = list(agent.items)
@@ -213,6 +249,7 @@ def test_clock_rejection_stops_persistent_without_retries_or_downgrade(runner, t
 def test_unrelated_tool_errors_do_not_trigger_clock_guidance(runner):
     mod, agent, waits, events, sends, script = runner
     agent.cfg.update(auth="api_key", api_base=mod._auth.RESOURCE, model="gpt-6.3-astra", reasoning_effort="persistent")
+    agent.credentials = lambda force_refresh=False: (None, "api_key")
     script([mod._providers.HTTPStatusError(400, "Unsupported tool type: clockwork")])
     status, message = agent.run_turn()
     assert status == "error" and "clockwork" in message and "login openai" not in message

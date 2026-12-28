@@ -829,9 +829,13 @@ def test_settings_and_models_retry_reader_sharing_errors(tmp_path, monkeypatch):
     assert hooks.configured("pre_bash")[0]["command"] == "exit 1"
     assert session.models_cache()["models"] == {"example": 100}
     assert min(attempts.values()) == 3
-    monkeypatch.setattr(session.fcntl, "read_text", lambda path: (_ for _ in ()).throw(PermissionError()))
-    assert session.models_cache() == {}
-    assert "could not load" in hooks.run_event("pre_bash", {}, cwd=tmp_path, blocking=True)
+    with monkeypatch.context() as m:
+        m.setattr(session.fcntl, "read_text", lambda path: (_ for _ in ()).throw(PermissionError()))
+        assert session.models_cache()["models"] == {"example": 100}  # unchanged catalog is still cached
+        models.write_bytes(b'{"models": {"new-model": 250}}')
+        assert session.models_cache() == {}
+        assert "could not load" in hooks.run_event("pre_bash", {}, cwd=tmp_path, blocking=True)
+    assert session.models_cache()["models"] == {"new-model": 250}
 
 
 def test_sidebar_unifies_existing_spellings_and_hidden_entries(tmp_path):

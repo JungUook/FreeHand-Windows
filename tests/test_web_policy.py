@@ -43,6 +43,11 @@ def test_ko_diagnostics_show_the_existing_tool_without_copying_its_contents(page
     page.eval(f"{RECEIPT}.querySelector('summary').click()")
     page.eval(f"{RECEIPT}.querySelector('button').click()")
     assert page.eval("document.activeElement.matches('.step > summary')")
+    events[1].update(name="request_user_input", args={"questions": [{"title": "private question"}]})
+    events[2]["diagnostic"].update(last_tool="request_user_input")
+    page.eval(f"drawHistory({json.dumps(events)})")
+    text = page.eval(f"{RECEIPT}.textContent")
+    assert "request_user_input" in text and "private" not in text
 
 
 def test_replay_rejects_private_fields_and_does_not_link_to_a_previous_turn(page):

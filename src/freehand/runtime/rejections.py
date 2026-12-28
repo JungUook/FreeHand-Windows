@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-TOOLS = ("bash", "clock", "freehand_agents", "freehand_mail")
+TOOLS = ("bash", "clock", "freehand_agents", "freehand_mail", "request_user_input")
 MODES = ("none", "disabled", "minimal", "low", "medium", "high", "xhigh", "max", "persistent", "ultra")
 MODEL = re.compile(r"(?:gpt-\d+(?:\.\d+)?(?:-(?:astra|sol|terra|luna|codex|mini|nano|pro))?|o[134](?:-mini)?)")
 FIELDS = {"category": ("policy", "invalid_prompt"), "code": ("invalid_prompt", "content_policy_violation"),

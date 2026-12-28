@@ -74,6 +74,10 @@ function harness(first) {
       if (name === "electron") return {
         app: { isPackaged: true, getPath: () => "/unused", requestSingleInstanceLock: () => false,
           quit() { if (h.allowStop) h.events.push("quit"); } },
+        Menu: { buildFromTemplate: items => ({ popup({ window }) {
+          assert.equal(window, h.window);
+          h.menu = Array.from(items, item => item.role ? [item.role, item.enabled !== false] : item.type);
+        } }) },
         BrowserWindow: FakeWindow, ipcMain: { on() {}, handle() {} },
       };
       if (name === "node:fs") return { readFileSync(file) {
@@ -117,6 +121,10 @@ function harness(first) {
     },
   });
   vm.runInContext(source, context, { timeout: 1000 });
+  h.frame = (capturePage, executeJavaScript = () => false) => {
+    context.setTimeout = setImmediate;
+    return context.smokeFrame({ capturePage, executeJavaScript });
+  };
   h.launch = () => context.launchWithRecovery();
   h.startWindows = () => {
     context.process.platform = "win32";
@@ -141,6 +149,53 @@ async function check() {
     await h.launch();
     await h.stop();
     assert.deepEqual(h.events.slice(-3), ["flushed", "shutdown", "quit"]);
+  }
+  {
+    const h = harness({ url: NEW });
+    await h.launch();
+    const rightClick = (isEditable, selectionText, flags) => {
+      h.menu = null;
+      const editFlags = { canUndo: false, canRedo: false, canCut: false, canCopy: false,
+        canPaste: false, canSelectAll: false, ...flags };
+      h.window.webContents.emit("context-menu", {}, { isEditable, selectionText, editFlags });
+      return h.menu;
+    };
+    assert.deepEqual(rightClick(true, "", { canPaste: true }), [
+      ["undo", false], ["redo", false], "separator", ["cut", false], ["copy", false],
+      ["paste", true], "separator", ["selectAll", false],
+    ]);
+    const selected = { canUndo: true, canCut: true, canCopy: true, canSelectAll: true };
+    assert.deepEqual(rightClick(true, "draft", selected), [
+      ["undo", true], ["redo", false], "separator", ["cut", true], ["copy", true],
+      ["paste", false], "separator", ["selectAll", true],
+    ]);
+    assert.deepEqual(rightClick(false, "reply", { canCopy: true }), [["copy", true]]);
+    assert.equal(rightClick(false, "reply", {}), null);
+    assert.equal(rightClick(false, "", { canCopy: true }), null);
+  }
+
+  {
+    const h = harness();
+    const blank = { resize: () => ({ toBitmap: () => Buffer.from([15, 15, 17, 255, 15, 15, 17, 255]) }) };
+    const page = { resize: () => ({ toBitmap: () => Buffer.from([15, 15, 17, 255, 230, 230, 232, 255]) }) };
+    let captures = 0, checks = 0, paints = 0;
+    const loading = script => {
+      if (script.includes("requestAnimationFrame")) { paints++; return; }
+      assert.match(script, /splash/);
+      assert.match(script, /iconsAsking/);
+      return ++checks === 1;
+    };
+    assert.equal(await h.frame(() => ++captures === 1 ? blank : page, loading), page);
+    assert.equal(checks, 3);
+    assert.equal(captures, 2);
+    assert.equal(paints, 2);
+    await assert.rejects(h.frame(() => blank), /blank/);
+
+    // Nonblank text alone used to let an installation with only initials pass.
+    const screen = { getElementById: () => null,
+      querySelector: selector => selector.includes(".initial") ? {} : null };
+    const render = script => vm.runInNewContext(script, { document: screen, iconsAsking: false });
+    await assert.rejects(h.frame(() => page, render), /service icons/);
   }
   for (const stale of [false, undefined]) {
     const h = harness({ url: NEW, stale });

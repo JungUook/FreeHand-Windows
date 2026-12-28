@@ -15,7 +15,7 @@ PAGE_TURNS = 32
 PAGE_BYTES = 512 * 1024
 TAIL_ROWS = 420
 VISIBLE = {"user", "assistant", "tool_call", "tool_result", "reasoning", "transcript_edit", "interrupt",
-           "changes", "compaction", "compaction_failed", "refusal", "turn_end", "finish"}
+           "changes", "compaction", "compaction_failed", "refusal", "turn_end", "turn_resume", "finish"}
 
 
 class StalePage(ValueError):

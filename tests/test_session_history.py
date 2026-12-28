@@ -80,6 +80,38 @@ def test_history_windows_match_full_replay_and_extend_the_cached_index(client, t
     assert client.request(url)[1]['history'] == control.history(d)
 
 
+def test_pages_count_all_original_image_slots_across_a_rewind(tmp_path, monkeypatch):
+    index = history_pages.HistoryIndex(tmp_path)
+    monkeypatch.setattr(history_pages, "PAGE_TURNS", 1)
+    (tmp_path / 'log').mkdir()
+    images = tmp_path / 'images'
+    images.mkdir()
+    for i in range(2, 9):
+        (images / f'{i:04d}.png').touch()
+    (images / 'legacy.png').touch()
+    append(tmp_path, dict(kind='user', text='Missing', images=1),
+           dict(kind='user', text='Shared', context_only=True, images=1),
+           dict(kind='user', text='Queued', queued=True, images=1),
+           dict(kind='user', text='Discarded', images=2),
+           dict(kind='user', text='Discarded follow-up', queued=True, images=1),
+           dict(kind='rewind', users=1),
+           dict(kind='user', text='Replacement', images=1, ts=1),
+           dict(kind='user', text='Follow-up', queued=True, images=1, ts=1),
+           dict(kind='user', text='Text only', queued=True, ts=1))
+
+    page = index.page()
+    recent = control.history(tmp_path, page)
+    assert page.before and recent[0]['n'] == 1
+    assert [(e['text'], e['pictures']) for e in recent] == [
+        ('Replacement', ['0007.png']), ('Follow-up', ['0008.png']), ('Text only', [])]
+    page = index.page(page.before)
+    older = control.history(tmp_path, page)
+    assert page.before is None
+    assert [(e['text'], e.get('pictures')) for e in older] == [
+        ('Missing', []), ('Shared', None), ('Queued', ['0003.png'])]
+    assert older + recent == control.history(tmp_path)
+
+
 def test_only_visible_tool_outputs_are_read(client, tmp_path, monkeypatch):
     d = session.create(None, interactive=True)
     (d / 'log').mkdir(exist_ok=True)

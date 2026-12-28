@@ -103,6 +103,7 @@ jobs:
       - run: uv sync --locked --extra dev --python ${{ matrix.python }}
       - run: >-
           uv run --no-sync python .github/scripts/ci.py parallel --shards 3 --
+          uv run --no-sync python .github/scripts/ci.py retry --
           uv run --no-sync pytest -q --suite=core
           --durations=20 --junitxml=test-results/core-shard-{shard}.xml -o faulthandler_timeout=120
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -153,7 +154,9 @@ jobs:
           FREEHAND_UI_ARTIFACTS: test-results/failures
           FREEHAND_UI_SCREENSHOTS: test-results/screenshots
         run: >-
-          uv run --no-sync pytest -q --suite=browser --require-browser --shard=${{ matrix.shard }}/3
+          uv run --no-sync python .github/scripts/ci.py retry --
+          uv run --no-sync pytest -q --suite=browser --require-browser
+          --shard=${{ matrix.shard }}/3
           --durations=20 --junitxml=test-results/browser.xml -o faulthandler_timeout=120
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()

@@ -437,8 +437,11 @@ class Responses:
             elif t == "message" and it.get("role") == "user":     # steered in mid-turn: the person's words
                 kept.append(it)
             elif t == "message":
-                kept.append({"type": "message", "role": it.get("role", "assistant"), "id": it.get("id"),
-                             "content": it.get("content", []), **({"phase": it["phase"]} if it.get("phase") else {})})
+                msg = {"type": "message", "role": it.get("role", "assistant"), "id": it.get("id"),
+                       "content": it.get("content", [])}
+                if isinstance(it.get("phase"), str) and it["phase"]:
+                    msg["phase"] = it["phase"]
+                kept.append(msg)
                 text += _text(it.get("content"))
             elif t == "function_call":
                 fields = ("type", "id", "call_id", "namespace", "name", "arguments")
@@ -477,6 +480,26 @@ class Responses:
         removed = len(items) - len(kept)
         items[:] = kept
         return removed
+
+    @staticmethod
+    def prune_transformations(items: list[dict[str, Any]], entries: list[Any],
+                              keep_ids: set[str] | None = None) -> int:
+        """Drop reasoning items the API already removed from the request (prefix or organization mismatch)."""
+        removed_ids = {
+            e["id"] for e in entries
+            if isinstance(e, dict) and e.get("type") == "reasoning" and e.get("action") == "removed"
+            and isinstance(e.get("id"), str) and e["id"]
+        }
+        if keep_ids:
+            removed_ids -= keep_ids
+        if not removed_ids:
+            return 0
+        kept = [it for it in items
+                if not (isinstance(it, dict) and it.get("type") == "reasoning" and it.get("id") in removed_ids)]
+        dropped = len(items) - len(kept)
+        if dropped:
+            items[:] = kept
+        return dropped
 
     # Output items go back without their IDs: with store=false nothing refers to them, and an
     # upstream that pools connections rejects an ID minted on another connection
@@ -533,7 +556,11 @@ class Responses:
         tier = request_tier(cfg, plan)
         if tier is not None:
             body["service_tier"] = tier
-        if cfg.get("reasoning_summary"):
+        # A hosted Persistent task keeps its original cutoff; a summary is not a timed request.
+        if (not plan and getattr(agent, "_compacting", False)
+                and getattr(agent, "agent", agent).cfg.get("reasoning_effort") == "persistent"):
+            body.pop("reasoning")
+        if cfg.get("reasoning_summary") and "reasoning" in body:
             body["reasoning"]["summary"] = cfg["reasoning_summary"]
         if cfg.get("prompt_cache_key", True):
             body["prompt_cache_key"] = agent.meta["session_id"]
@@ -1730,6 +1757,7 @@ class Anthropic:
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
         try:
             import anthropic
+            import httpx2
         except ImportError:
             raise HTTPStatusError(400, json.dumps({"error": {"message": "the Anthropic provider needs the anthropic "
                                                              "package: pip install anthropic"}})) from None
@@ -1773,8 +1801,11 @@ class Anthropic:
             agent._check_cancel()
             cause = f" ({exc.__cause__})" if exc.__cause__ else ""     # "Connection refused" is said only there
             raise ConnectionError(f"Anthropic API connection failed: {exc}{cause}") from None
-        except Exception:
+        except Exception as exc:
             agent._check_cancel()                 # a stream closed by cancel() surfaces as some transport error
+            # Once the SDK has returned the stream, its reads can fail without an APIConnectionError wrapper.
+            if isinstance(exc, (httpx2.ReadError, httpx2.ReadTimeout, httpx2.RemoteProtocolError)):
+                raise StreamInterrupted(f"{type(exc).__name__}: {exc}") from None
             raise
         finally:
             try:

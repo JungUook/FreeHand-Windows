@@ -136,6 +136,7 @@ def test_sound_suggestions_and_retry_do_not_post_a_chat_message(studio):
     assert not page.eval("input.value")
     page.eval("part('close').click()")
     page.wait_for("!dialog.open")
-    page.eval("void tryAgain(1, ' /Sound private retry')")
+    page.eval("drawHistory([{type:'user', n:0, text:' /Sound private retry'}, "
+              "{type:'turn_end', status:'error', turn:1}]); log.querySelector('.again').click()")
     page.wait_for("dialog.open && part('prompt')?.value === 'private retry' && !part('check').disabled")
     assert actions == [{"action": "status"}, {"action": "status"}]

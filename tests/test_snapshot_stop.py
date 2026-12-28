@@ -178,7 +178,8 @@ def test_stop_during_final_diff_releases_repository(tmp_path, monkeypatch):
         original = c.snaps._run
 
         def stall(cmd, env, **kwargs):
-            if "now" in cmd and "commit" in cmd:
+            # The commit label travels over stdin. Block only the first commit after the tool's edit.
+            if "commit" in cmd and (work / "changed").exists() and not (work / "started").exists():
                 script = "from pathlib import Path; import time; Path('started').touch(); time.sleep(8)"
                 cmd = [sys.executable, "-c", script]
             return original(cmd, env, **kwargs)

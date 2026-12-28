@@ -158,7 +158,12 @@ class Console:
             writer = wt.HANDLE(msvcrt.get_osfhandle(self.writer))
             written = wt.DWORD()
             # A PIPE_NOWAIT write larger than the pipe's quota can accept zero bytes even on an empty pipe.
-            check(kernel.WriteFile(writer, data, min(len(data), 4096), ct.byref(written), None))
+            size = min(len(data), 4096)
+            while size:
+                check(kernel.WriteFile(writer, data, size, ct.byref(written), None))
+                if written.value:
+                    break
+                size //= 2
             return written.value
 
     def resize(self, rows: int, cols: int) -> None:

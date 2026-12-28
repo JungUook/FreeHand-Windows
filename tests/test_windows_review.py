@@ -331,6 +331,23 @@ def test_missing_bash_keeps_shell_available(tmp_path, monkeypatch):
     assert "Git for Windows" in notices[0]
 
 
+def test_windows_redirected_streams_handle_bom_and_output_lf(monkeypatch):
+    import io
+    stream = io.TextIOWrapper(io.BytesIO("작업\r\n".encode("utf-8-sig")), encoding="cp1252")
+    out = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    err = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stdin", stream)
+        patch.setattr(sys, "stdout", out)
+        patch.setattr(sys, "stderr", err)
+        cli.utf8_when_redirected()
+    assert stream.read() == "작업\n"
+    for destination in (out, err):
+        destination.write("완료 ✓\n")
+        destination.flush()
+        assert destination.buffer.getvalue() == "완료 ✓\n".encode("utf-8")
+
+
 def test_utf8_bom_config_and_frontmatter(tmp_path):
     path = tmp_path / ".freehand/commands/task.md"
     skill = tmp_path / ".agents/skills/deploy/SKILL.md"
@@ -349,9 +366,10 @@ def test_reveal_quotes_commas(tmp_path, monkeypatch):
     file.touch()
     spawn = Mock()
     monkeypatch.setattr(subprocess, "Popen", spawn)
-    server.linked_file_action(file, "reveal")
+    # Reveal is dispatched directly to the file manager, independently of the file-open allowlist.
+    server.run_file_command(file, "reveal")
     assert spawn.call_args.args[0].endswith(f' /select,"{file}"')
-    assert Path(spawn.call_args.kwargs["executable"]).name == "explorer.exe"
+    assert Path(spawn.call_args.kwargs["executable"]) == Path(os.environ["SystemRoot"]) / "explorer.exe"
 
 
 def test_installer_native_steps_and_docs(tmp_path):

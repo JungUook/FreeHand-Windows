@@ -250,8 +250,8 @@ def test_linux_desktop_release_builds_and_collects_rpm_alongside_existing_format
 
     source = (WORKFLOWS / "desktop-release.yml").read_text()
     packaging = job(source, "package")
-    # The native Ubuntu runner is x64; the bundled CLI and Electron must have the same architecture.
-    assert "os: [macos-15, macos-15-intel, ubuntu-24.04]" in packaging
+    # Native x64 runners for Linux and Windows: the bundled CLI and Electron must have the same architecture.
+    assert "os: [macos-15, macos-15-intel, ubuntu-24.04, windows-2025]" in packaging
     linux_deps = re.search(
         r"(?ms)^      - name: Install Linux packaging tools\n(.*?)(?=^      - )", packaging,
     )
@@ -264,4 +264,57 @@ def test_linux_desktop_release_builds_and_collects_rpm_alongside_existing_format
     # Builders retain every configured format; only the joined job can publish.
     assert "--publish always" not in source
     assert "release-updates.js publish" in job(source, "publish")
-    assert "npx electron-builder --publish never $extra" in packaging
+    assert "npx electron-builder --publish never --config scripts/builder-config.js $extra" in packaging
+
+
+def test_windows_install_and_browser_are_part_of_the_required_jobs():
+    workflow = (WORKFLOWS / 'ci.yml').read_text()
+    scope = job(workflow, 'scope')
+    assert "'[\"windows-latest\"]'" in scope
+    assert 'install.ps1 -NoUpdateShell' in job(workflow, 'install-script')
+    browser = job(workflow, 'browser')
+    assert '--suite=browser --require-browser' in browser
+    assert '--shard=${{ matrix.shard }}/3' in browser
+
+
+def test_the_windows_installer_is_published_only_after_it_was_installed_and_started():
+    package = job((WORKFLOWS / "desktop-release.yml").read_text(), "package")
+    check = package.index("./.github/scripts/windows_installer.ps1")
+    assert package.index("npx electron-builder") < check < package.index("name: Freehand-${{ matrix.os }}")
+    assert "Freehand-Setup-" in package and "            desktop/dist/*.exe\n" in package
+    script = (ROOT / ".github/scripts/windows_installer.ps1").read_text(encoding="utf-8")
+    steps = ("Invoke-Checked $setup", "Invoke-Checked $app", "Invoke-Checked $remove", "windows-installer.yml")
+    assert [script.index(step) for step in steps] == sorted(script.index(step) for step in steps)
+    # A build from a checkout keeps a name of its own.
+    data = json.loads((ROOT / 'desktop/package.json').read_text())
+    assert '--publish never' in data['scripts']['dist']
+    assert '--config scripts/builder-config.js' in package
+    config = (ROOT / 'desktop/scripts/builder-config.js').read_text()
+    assert 'local.freehand.windows' in config and 'Freehand Local' in config
+    assert "'Freehand Local.exe'" in script
+    assert 'install.ps1' not in (WORKFLOWS / 'release.yml').read_text()
+
+
+def test_cross_platform_smoke_uses_an_isolated_home():
+    manifest = json.loads((ROOT / 'desktop/package.json').read_text())
+    assert manifest['scripts']['smoke'] == 'node scripts/smoke.js'
+    main = (ROOT / 'desktop/main.js').read_text(encoding='utf-8')
+    assert 'process.env.FREEHAND_HOME = path.join(profile,' in main
+    assert 'await callService("/api/shutdown", {})' in main.split('if (SMOKE) {', 1)[1].split('if (!SMOKE)')[0]
+
+
+def test_every_install_guide_names_the_first_release_with_windows_support():
+    for suffix in ("", ".zh-CN", ".es", ".fr", ".ko", ".ja"):
+        readme = (ROOT / f"README{suffix}.md").read_text(encoding="utf-8")
+        assert "docs/windows.md" in readme and "install.ps1" in readme, suffix
+        assert "0.2.0" in readme and "0.1.6" not in readme and "Git for Windows" in readme, suffix
+        assert "uv tool install --python 3.12 freehand-ai" in readme, suffix
+
+
+def test_linux_bundle_starts_on_debian_12_before_packaging():
+    package = job((WORKFLOWS / "desktop-release.yml").read_text(), "package")
+    # The runner's system libpython may require a newer glibc than Debian 12 ships.
+    assert package.index("UV_MANAGED_PYTHON=1") < package.index("uv sync --locked")
+    assert 'debian:12@sha256:' in package
+    assert package.index("npm run bundle:cli") < package.index("/bundle/freehand --version") < package.index(
+        "npx electron-builder")

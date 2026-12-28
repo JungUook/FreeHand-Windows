@@ -1,7 +1,7 @@
 {
   "name": "freehand-desktop",
   "productName": "Freehand",
-  "version": "0.1.6",
+  "version": "0.2.0",
   "description": "A local-first AI workbench with a bundled Freehand CLI.",
   "homepage": "https://github.com/microsoft/FreeHand",
   "license": "MIT",
@@ -11,7 +11,7 @@
     "start": "electron .",
     "smoke": "node scripts/smoke.js",
     "app": "npm run bundle:cli && node scripts/dev-app.js",
-    "dist": "npm run bundle:cli && electron-builder --config scripts/builder-config.js",
+    "dist": "npm run bundle:cli && electron-builder --config scripts/builder-config.js --publish never",
     "bundle:cli": "node scripts/bundle-cli.js",
     "test:build-deps": "node ../tests/desktop_build_dependencies.js",
     "test:updates": "node ../tests/desktop_updates.js && node ../tests/desktop_release_updates.js"
@@ -56,6 +56,32 @@
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true
+    },
+    "dmg": {
+      "title": "${productName}",
+      "icon": null,
+      "background": "build/dmg-background.tiff",
+      "iconSize": 128,
+      "iconTextSize": 13,
+      "contents": [
+        {
+          "x": 190,
+          "y": 205
+        },
+        {
+          "x": 450,
+          "y": 205,
+          "type": "link",
+          "path": "/Applications"
+        },
+        {
+          "x": 320,
+          "y": 620,
+          "type": "file",
+          "path": "build/dmg-background.tiff",
+          "name": ".background.tiff"
+        }
+      ]
     },
     "linux": {
       "icon": "build/icon.png",
