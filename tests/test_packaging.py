@@ -192,7 +192,12 @@ def test_windows_local_update_never_replaces_the_running_port(monkeypatch, capsy
     monkeypatch.setattr(sys, "frozen", frozen, raising=False)
     monkeypatch.setattr(cli.subprocess, "call", lambda *a, **k: pytest.fail("must not replace this install"))
     assert cli.cmd_update(None) == 0
-    assert ("Desktop" if frozen else "install.ps1") in capsys.readouterr().out
+    message = capsys.readouterr().out
+    checkout = str(Path(__file__).resolve().parents[1])
+    if frozen:
+        assert "Desktop" in message and checkout not in message
+    else:
+        assert "install.ps1" in message and checkout in message
 
 
 @pytest.mark.parametrize("platform,frozen,library_path,expected", [

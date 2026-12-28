@@ -1436,7 +1436,9 @@ def cmd_update(args: argparse.Namespace) -> int:
         if getattr(sys, "frozen", False):
             print("This CLI ships with Freehand Local Desktop. Close it and stop the service before reinstalling.")
         else:
-            print("To update this Windows build, run .\\install.ps1 from the updated Freehand Local checkout.")
+            checkout = Path(freehand.__file__).resolve().parents[2]
+            folder = str(checkout) if (checkout / "install.ps1").is_file() else "the updated Freehand Local checkout"
+            print(f"To update this Windows build, run .\\install.ps1 in PowerShell from {folder}.")
         return 0
     cmd = update_command(Path(sys.prefix), Path(freehand.__file__))
     if cmd is None:
